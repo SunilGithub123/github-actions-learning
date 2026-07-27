@@ -1,0 +1,75 @@
+# Required secrets (from caller):
+#   - none
+# Purpose: restart a Kubernetes deployment with environment protection.
+# Inputs: target environment, namespace, deployment name, cluster, and role details.
+# Caller: uses: my-org/shared-actions/.github/workflows/restart-k8s.yml@v1
+run-name: >-
+  ${{ github.event_name == 'pull_request'
+    && format('PR #{0}: {1}', github.event.pull_request.number, github.event.pull_request.title)
+    || github.event_name == 'issue_comment'
+    && format('Comment #{0}: {1}', github.event.issue.number, github.event.comment.body)
+    || format('{0} on {1}', github.workflow, github.ref_name) }}
+
+permissions: {}
+on:
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        required: true
+      namespace:
+        type: string
+        required: true
+      deploymentName:
+        type: string
+        required: true
+      awsAccountId:
+        type: string
+        required: true
+      awsRegion:
+        type: string
+        default: us-east-1
+      roleName:
+        type: string
+        required: true
+      clusterName:
+        type: string
+        required: true
+
+jobs:
+  restart:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: restart-${{ inputs.environment }}-${{ inputs.namespace }}-${{ inputs.deploymentName }}
+      cancel-in-progress: false
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+      - name: Authenticate to AWS
+        uses: my-org/shared-actions/action-aws-auth@v1
+        with:
+          awsAccountId: ${{ inputs.awsAccountId }}
+          awsRegion: ${{ inputs.awsRegion }}
+          roleName: ${{ inputs.roleName }}
+      - name: Update kubeconfig
+        env:
+          CLUSTER_NAME: ${{ inputs.clusterName }}
+          AWS_REGION: ${{ inputs.awsRegion }}
+        run: aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$AWS_REGION"
+      - name: Restart deployment
+        env:
+          DEPLOYMENT_NAME: ${{ inputs.deploymentName }}
+          NAMESPACE: ${{ inputs.namespace }}
+        run: kubectl rollout restart "deployment/$DEPLOYMENT_NAME" -n "$NAMESPACE"
+      - name: Wait for rollout
+        env:
+          DEPLOYMENT_NAME: ${{ inputs.deploymentName }}
+          NAMESPACE: ${{ inputs.namespace }}
+        run: kubectl rollout status "deployment/$DEPLOYMENT_NAME" -n "$NAMESPACE"

@@ -1,0 +1,16 @@
+{
+  "extends": ["config:recommended"],
+  "schedule": ["before 5am on the first day of the month"],
+  "dependencyDashboard": true,
+  "packageRules": [
+    {
+      "matchManagers": ["github-actions"],
+      "pinDigests": true
+    },
+    {
+      "matchManagers": ["github-actions"],
+      "matchPackageNames": ["actions/*"],
+      "groupName": "GitHub-maintained Actions"
+    }
+  ]
+}

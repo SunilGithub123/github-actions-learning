@@ -1,0 +1,1 @@
+These tiny Java and Node.js projects power the shared repository self-test workflow. Keep them minimal so reusable workflow checks stay fast, deterministic, and focused on validating workflow contracts rather than application behavior.

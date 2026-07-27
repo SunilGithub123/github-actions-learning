@@ -1,0 +1,36 @@
+# Purpose: manually restart a service in staging.
+# Inputs: service and namespace.
+# Required secrets (from caller): none.
+# Caller: run manually with workflow_dispatch.
+run-name: >-
+  ${{ github.event_name == 'pull_request'
+    && format('PR #{0}: {1}', github.event.pull_request.number, github.event.pull_request.title)
+    || github.event_name == 'issue_comment'
+    && format('Comment #{0}: {1}', github.event.issue.number, github.event.comment.body)
+    || format('{0} on {1}', github.workflow, github.ref_name) }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      service:
+        type: string
+        required: true
+        default: my-service
+      namespace:
+        type: string
+        default: staging
+
+permissions: {}
+
+jobs:
+  restart:
+    uses: my-org/shared-actions/.github/workflows/restart-k8s.yml@v1
+    # permissions: are set by the callee reusable
+    with:
+      environment: staging
+      namespace: ${{ inputs.namespace }}
+      deploymentName: ${{ inputs.service }}
+      awsAccountId: <aws-account-id>
+      awsRegion: <region>
+      roleName: deploy-role
+      clusterName: staging-cluster

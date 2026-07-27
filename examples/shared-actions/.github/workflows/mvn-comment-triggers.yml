@@ -1,0 +1,131 @@
+# Required secrets (from caller):
+#   - none
+# Purpose: react to PR comments that request a Maven release.
+# Inputs: Java version.
+# Caller: issue_comment workflow uses my-org/shared-actions/.github/workflows/mvn-comment-triggers.yml@v1
+run-name: >-
+  ${{ github.event_name == 'pull_request'
+    && format('PR #{0}: {1}', github.event.pull_request.number, github.event.pull_request.title)
+    || github.event_name == 'issue_comment'
+    && format('Comment #{0}: {1}', github.event.issue.number, github.event.comment.body)
+    || format('{0} on {1}', github.workflow, github.ref_name) }}
+
+permissions: {}
+on:
+  workflow_call:
+    inputs:
+      javaVersion:
+        type: string
+        default: '21'
+    secrets:
+      ghToken:
+        required: false
+
+jobs:
+  authorize:
+    if: ${{ github.event.issue.pull_request }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+      issues: write
+    outputs:
+      allowed: ${{ steps.gate.outputs.allowed }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+      - name: Checkout shared-actions (self)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: my-org/shared-actions
+          ref: v1
+          path: .shared-actions
+      - id: gate
+        uses: ./.shared-actions/action-authorize-comment
+        with:
+          githubToken: ${{ secrets.GITHUB_TOKEN }}
+
+  detect:
+    needs: [authorize]
+    if: ${{ needs.authorize.outputs.allowed == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      matched: ${{ steps.detect.outputs.matched }}
+      release_version: ${{ steps.detect.outputs.release_version }}
+      development_version: ${{ steps.detect.outputs.development_version }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+      - name: Detect Maven release request
+        id: detect
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        with:
+          script: |
+            const body = context.payload.comment?.body || '';
+            const match = body.match(/mvn\s+release\s+(\S+)\s+(\S+)/i);
+            core.setOutput('matched', match ? 'true' : 'false');
+            core.setOutput('release_version', match ? match[1] : '');
+            core.setOutput('development_version', match ? match[2] : '');
+  release:
+    needs: [authorize, detect]
+    if: ${{ needs.authorize.outputs.allowed == 'true' && needs.detect.outputs.matched == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      packages: write
+      issues: write
+      pull-requests: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+      - name: Post release start comment
+        if: ${{ github.event.issue.pull_request }}
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        with:
+          script: |
+            await github.rest.issues.createComment({owner: context.repo.owner, repo: context.repo.repo, issue_number: context.issue.number, body: ':rocket: Starting Maven release...'});
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.ghToken || github.token }}
+      - name: Set up Java and Maven
+        uses: my-org/shared-actions/action-setup-java@v1
+        with:
+          javaVersion: ${{ inputs.javaVersion }}
+          ghToken: ${{ secrets.ghToken || github.token }}
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - name: Run Maven release
+        env:
+          RELEASE_VERSION: ${{ needs.detect.outputs.release_version }}
+          DEVELOPMENT_VERSION: ${{ needs.detect.outputs.development_version }}
+        run: |
+          mvn -B release:prepare release:perform \
+            -DreleaseVersion="$RELEASE_VERSION" \
+            -DdevelopmentVersion="$DEVELOPMENT_VERSION" \
+            -DpushChanges=true
+      - name: Post release success comment
+        if: ${{ success() && github.event.issue.pull_request }}
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        with:
+          script: |
+            await github.rest.issues.createComment({owner: context.repo.owner, repo: context.repo.repo, issue_number: context.issue.number, body: ':white_check_mark: Maven release completed.'});
+      - name: Post release failure comment
+        if: ${{ failure() && github.event.issue.pull_request }}
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        with:
+          script: |
+            await github.rest.issues.createComment({owner: context.repo.owner, repo: context.repo.repo, issue_number: context.issue.number, body: ':red_circle: Maven release failed.'});

@@ -1,0 +1,86 @@
+# Required secrets (from caller):
+#   - PULUMI_ACCESS_TOKEN    (pulumi-*)
+# Optional secrets:
+#   - NPM_TOKEN              (setup-node)
+# Purpose: apply Pulumi changes with environment protection and OIDC cloud auth.
+# Inputs: stack name, environment, working directory, Pulumi version, Node version, and role details.
+# Caller: uses: my-org/shared-actions/.github/workflows/pulumi-apply.yml@v1
+run-name: >-
+  ${{ github.event_name == 'pull_request'
+    && format('PR #{0}: {1}', github.event.pull_request.number, github.event.pull_request.title)
+    || github.event_name == 'issue_comment'
+    && format('Comment #{0}: {1}', github.event.issue.number, github.event.comment.body)
+    || format('{0} on {1}', github.workflow, github.ref_name) }}
+
+permissions: {}
+on:
+  workflow_call:
+    inputs:
+      stackName:
+        type: string
+        required: true
+      environment:
+        type: string
+        required: true
+      workDir:
+        type: string
+        default: infra
+      pulumiVersion:
+        type: string
+        default: latest
+      nodeVersion:
+        type: string
+        default: '20'
+      awsAccountId:
+        type: string
+        required: true
+      awsRegion:
+        type: string
+        default: us-east-1
+      roleName:
+        type: string
+        required: true
+    secrets:
+      PULUMI_ACCESS_TOKEN:
+        required: true
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: pulumi-apply-${{ inputs.environment }}-${{ inputs.stackName }}
+      cancel-in-progress: false
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install Pulumi
+        uses: my-org/shared-actions/action-install-pulumi@v1
+        with:
+          pulumiVersion: ${{ inputs.pulumiVersion }}
+          nodeVersion: ${{ inputs.nodeVersion }}
+      - name: Authenticate to AWS
+        uses: my-org/shared-actions/action-aws-auth@v1
+        with:
+          awsAccountId: ${{ inputs.awsAccountId }}
+          awsRegion: ${{ inputs.awsRegion }}
+          roleName: ${{ inputs.roleName }}
+      - name: Select stack
+        working-directory: ${{ inputs.workDir }}
+        env:
+          PULUMI_ACCESS_TOKEN: ${{ secrets.PULUMI_ACCESS_TOKEN }}
+          STACK_NAME: ${{ inputs.stackName }}
+        run: pulumi stack select "$STACK_NAME"
+      - name: Apply Pulumi changes
+        working-directory: ${{ inputs.workDir }}
+        env:
+          PULUMI_ACCESS_TOKEN: ${{ secrets.PULUMI_ACCESS_TOKEN }}
+        run: pulumi up --yes --skip-preview

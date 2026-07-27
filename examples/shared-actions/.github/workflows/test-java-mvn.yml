@@ -1,0 +1,122 @@
+# Required secrets (from caller):
+#   - none
+# Purpose: run Maven tests with optional Docker Compose dependencies.
+# Inputs: Java version, test command, working directory, runner, artifacts, and Compose controls.
+# Caller: uses: my-org/shared-actions/.github/workflows/test-java-mvn.yml@v1
+run-name: >-
+  ${{ github.event_name == 'pull_request'
+    && format('PR #{0}: {1}', github.event.pull_request.number, github.event.pull_request.title)
+    || github.event_name == 'issue_comment'
+    && format('Comment #{0}: {1}', github.event.issue.number, github.event.comment.body)
+    || format('{0} on {1}', github.workflow, github.ref_name) }}
+
+permissions: {}
+on:
+  workflow_call:
+    inputs:
+      javaVersion:
+        type: string
+        default: '21'
+      testCommand:
+        type: string
+        default: mvn -B -U clean verify
+      useCompose:
+        type: boolean
+        default: false
+      composeCommand:
+        type: string
+        default: docker compose -f docker-compose.yml
+      workDir:
+        type: string
+        default: .
+      runner:
+        type: string
+        default: '["ubuntu-latest"]'
+      outputFolder:
+        type: string
+        default: target
+      artifactName:
+        type: string
+        default: maven-test-results
+    secrets:
+      ghToken:
+        required: false
+
+jobs:
+  test:
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.event.pull_request.head.sha || github.sha }}-maven-test
+      cancel-in-progress: true
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Set up Java and Maven
+        uses: my-org/shared-actions/action-setup-java@v1
+        with:
+          javaVersion: ${{ inputs.javaVersion }}
+          ghToken: ${{ secrets.ghToken || github.token }}
+      - name: Restore caches
+        uses: my-org/shared-actions/action-restore-caches@v1
+        with:
+          cache_key_input: '**/pom.xml'
+      - name: Pull Compose services
+        if: ${{ inputs.useCompose }}
+        working-directory: ${{ inputs.workDir }}
+        env:
+          COMPOSE_COMMAND: ${{ inputs.composeCommand }}
+        run: bash -eo pipefail -c "$COMPOSE_COMMAND pull"
+      - name: Start Compose services
+        if: ${{ inputs.useCompose }}
+        working-directory: ${{ inputs.workDir }}
+        env:
+          COMPOSE_COMMAND: ${{ inputs.composeCommand }}
+        run: bash -eo pipefail -c "$COMPOSE_COMMAND up -d"
+      - name: Run Maven tests
+        working-directory: ${{ inputs.workDir }}
+        env:
+          TEST_COMMAND: ${{ inputs.testCommand }}
+        run: bash -eo pipefail -c "$TEST_COMMAND"
+      - name: Save caches
+        if: ${{ always() }}
+        uses: my-org/shared-actions/action-save-caches@v1
+        with:
+          cache_key_input: '**/pom.xml'
+          outputFolder: ${{ inputs.outputFolder }}
+      - name: Upload reports and logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ inputs.artifactName }}
+          if-no-files-found: warn
+          path: |
+            ${{ inputs.workDir }}/**/target/surefire-reports/**
+            ${{ inputs.workDir }}/**/target/failsafe-reports/**
+            ${{ inputs.workDir }}/**/*.log
+      - name: Write summary
+        if: always()
+        env:
+          JAVA_VERSION: ${{ inputs.javaVersion }}
+          WORK_DIR: ${{ inputs.workDir }}
+          ARTIFACT_NAME: ${{ inputs.artifactName }}
+          USE_COMPOSE: ${{ inputs.useCompose }}
+        run: |
+          {
+            echo "## Maven test result"
+            echo ""
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            printf "| Java | \`%s\` |\n" "$JAVA_VERSION"
+            printf "| Work dir | \`%s\` |\n" "$WORK_DIR"
+            printf "| Compose | \`%s\` |\n" "$USE_COMPOSE"
+            printf "| Artifact | \`%s\` |\n" "$ARTIFACT_NAME"
+          } >> "$GITHUB_STEP_SUMMARY"
+        shell: bash

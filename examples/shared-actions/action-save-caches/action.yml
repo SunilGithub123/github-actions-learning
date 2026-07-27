@@ -1,0 +1,42 @@
+name: Save dependency caches
+description: Save Maven, Node, and optional build output caches when the key is new.
+inputs:
+  cache_key_input:
+    description: Glob or file path used to compute the cache key hash.
+    required: true
+  outputFolder:
+    description: Optional output folder to include in the saved cache.
+    required: false
+    default: target
+  extraPaths:
+    description: Optional additional cache paths, one per line.
+    required: false
+    default: ''
+  cacheKeyPrefix:
+    description: Cache key namespace. Defaults to the calling repository.
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Check cache key
+      id: lookup
+      uses: actions/cache/restore@d4323d4df104b026a6aa633fdb11d772146be0bf # v4.2.2
+      with:
+        path: |
+          ~/.m2/repository
+          node_modules
+          ${{ inputs.outputFolder }}
+          ${{ inputs.extraPaths }}
+        key: ${{ inputs.cacheKeyPrefix || github.repository }}-${{ runner.os }}-deps-${{ hashFiles(inputs.cache_key_input) }}
+        lookup-only: true
+    - name: Save caches
+      if: ${{ steps.lookup.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@d4323d4df104b026a6aa633fdb11d772146be0bf # v4.2.2
+      with:
+        path: |
+          ~/.m2/repository
+          node_modules
+          ${{ inputs.outputFolder }}
+          ${{ inputs.extraPaths }}
+        key: ${{ inputs.cacheKeyPrefix || github.repository }}-${{ runner.os }}-deps-${{ hashFiles(inputs.cache_key_input) }}

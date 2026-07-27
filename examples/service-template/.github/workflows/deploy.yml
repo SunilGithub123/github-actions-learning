@@ -1,0 +1,35 @@
+name: Deploy
+run-name: ${{ format('Deploy {0} on {1}', inputs.environment, github.ref_name) }}
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        type: choice
+        required: true
+        options: [dev01, staging, uat, prod]
+      imageTag:
+        type: string
+        required: true
+      imageDigest:
+        type: string
+        required: true
+permissions: {}
+jobs:
+  deploy:
+    permissions:
+      contents: read
+      id-token: write
+      deployments: write
+    uses: my-org/shared-actions/.github/workflows/deploy-k8s.yml@v1
+    with:
+      environment: ${{ inputs.environment }}
+      imageName: <registry>/my-service
+      imageTag: ${{ inputs.imageTag }}
+      imageDigest: ${{ inputs.imageDigest }}
+      namespace: my-service
+      awsAccountId: <aws-account-id>
+      awsRegion: <region>
+      roleName: github-actions-deploy
+      clusterName: my-service-${{ inputs.environment }}
+      signatureIdentityRegexp: '^https://github.com/my-org/my-service/'
+    secrets: inherit

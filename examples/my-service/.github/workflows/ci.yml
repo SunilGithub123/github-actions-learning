@@ -1,0 +1,101 @@
+name: CI
+
+run-name: >-
+  ${{ github.event_name == 'pull_request'
+    && format('PR #{0}: {1}', github.event.pull_request.number, github.event.pull_request.title)
+    || github.event_name == 'issue_comment'
+    && format('Comment #{0}: {1}', github.event.issue.number, github.event.comment.body)
+    || format('{0} on {1}', github.workflow, github.ref_name) }}
+
+concurrency:
+  group: ci-${{ github.event.pull_request.head.sha || github.sha }}
+  cancel-in-progress: true
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/ci.yml'
+      - 'src/**'
+      - 'pom.xml'
+      - 'helm/**'
+      - 'docs/**'
+      - '**/*.md'
+  merge_group: # Keep merge-queue required checks equivalent to PR checks.
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      app: ${{ steps.filter.outputs.app }}
+      helm: ${{ steps.filter.outputs.helm }}
+      docs: ${{ steps.filter.outputs.docs }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+      - name: Detect changed paths
+        id: filter
+        uses: dorny/paths-filter@de90cc6fb38fc0963ad72b210f1f284cd68cea36 # v3.0.2
+        with:
+          token: ${{ github.token }}
+          filters: |
+            app:
+              - '.github/workflows/ci.yml'
+              - 'src/**'
+              - 'pom.xml'
+            helm:
+              - 'helm/**'
+            docs:
+              - 'docs/**'
+              - '**/*.md'
+
+  # Runs Maven tests and starts Docker Compose dependencies through the shared workflow.
+  test:
+    needs: changes
+    if: needs.changes.outputs.app == 'true'
+    uses: my-org/shared-actions/.github/workflows/test-java-mvn.yml@v1
+    with:
+      javaVersion: '21'
+      outputFolder: 'target'
+      runner: '[ "ubuntu-latest" ]'
+      useCompose: true
+      composeCommand: 'docker compose up -d --wait --quiet-pull || docker compose logs'
+    secrets: inherit
+
+  # Sends Maven and JaCoCo output to the shared quality scan workflow.
+  sonar:
+    needs: [changes, test]
+    if: needs.changes.outputs.app == 'true'
+    uses: my-org/shared-actions/.github/workflows/sonarqube-java-mvn.yml@v1
+    with:
+      javaVersion: '21'
+    secrets: inherit
+
+  # Validates the Helm chart without duplicating chart logic in this repo.
+  helm-validate:
+    needs: changes
+    if: needs.changes.outputs.helm == 'true' || needs.changes.outputs.app == 'true'
+    uses: my-org/shared-actions/.github/workflows/helm-validate.yml@v1
+    secrets: inherit
+
+  # Builds the container image and only pushes from trusted main-branch pushes.
+  docker:
+    needs: changes
+    if: needs.changes.outputs.app == 'true'
+    uses: my-org/shared-actions/.github/workflows/build-docker.yml@v1
+    with:
+      sha: ${{ github.event.pull_request.head.sha || github.sha }}
+      imageName: 'my-service'
+      dockerFile: './Dockerfile'
+      buildCommand: 'mvn -B -T1C -U clean install -DskipTests=true'
+      javaVersion: '21'
+      push: ${{ !github.event.pull_request.head.repo.fork && github.ref == 'refs/heads/main' && github.event_name == 'push' }}
+    secrets: inherit

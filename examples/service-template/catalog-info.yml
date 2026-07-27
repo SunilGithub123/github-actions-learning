@@ -1,0 +1,9 @@
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  name: my-service
+  description: Service scaffold using shared GitHub Actions
+spec:
+  type: service
+  lifecycle: experimental
+  owner: my-team

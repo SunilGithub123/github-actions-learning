@@ -1,0 +1,145 @@
+name: Build Docker image
+description: Check out a revision, prepare runtimes, build, and optionally push an architecture-specific image.
+inputs:
+  sha:
+    description: Git revision to check out and use in the image tag.
+    required: true
+  imageName:
+    description: Image name without registry.
+    required: true
+  dockerFile:
+    description: Dockerfile path.
+    default: Dockerfile
+  context:
+    description: Docker build context.
+    default: .
+  buildCommand:
+    description: Command that prepares the Docker context.
+    required: true
+  push:
+    description: Whether to push the image.
+    default: 'true'
+  architecture:
+    description: Target CPU architecture, amd64 or arm64.
+    required: true
+  javaVersion:
+    description: Java version to install, or 0 to skip.
+    default: '0'
+  nodeVersion:
+    description: Node.js version to install, or 0 to skip.
+    default: '0'
+  registry:
+    description: Container registry host or namespace.
+    default: ghcr.io/my-org
+  registryUser:
+    description: Registry user.
+    required: false
+    default: ''
+  registryPassword:
+    description: Registry password or token.
+    required: false
+    default: ''
+  imageBuildArgs:
+    description: Newline separated Docker build arguments as KEY=VALUE.
+    required: false
+    default: ''
+  dockerSecrets:
+    description: Newline separated Docker BuildKit secrets as id=name,env=NAME.
+    required: false
+    default: ''
+outputs:
+  image:
+    description: Built image URL.
+    value: ${{ steps.meta.outputs.image }}
+runs:
+  using: composite
+  steps:
+    - name: Validate architecture
+      shell: bash
+      env:
+        ARCHITECTURE: ${{ inputs.architecture }}
+      run: |
+        case "$ARCHITECTURE" in
+          amd64|arm64) ;;
+          *) echo "architecture must be amd64 or arm64" >&2; exit 1 ;;
+        esac
+    - name: Check out source
+      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      with:
+        ref: ${{ inputs.sha }}
+    - name: Set image metadata
+      id: meta
+      shell: bash
+      env:
+        REGISTRY: ${{ inputs.registry }}
+        IMAGE_NAME: ${{ inputs.imageName }}
+        SHA: ${{ inputs.sha }}
+        ARCHITECTURE: ${{ inputs.architecture }}
+      run: echo "image=$REGISTRY/$IMAGE_NAME:$SHA-$ARCHITECTURE" >> "$GITHUB_OUTPUT"
+    - name: Set up Java
+      if: ${{ inputs.javaVersion != '0' }}
+      uses: actions/setup-java@3a4f6e1af504cf6a31855fa4c79bc09ba1ba2eeb # v4.7.1
+      with:
+        distribution: temurin
+        java-version: ${{ inputs.javaVersion }}
+        cache: maven
+    - name: Set up Node.js
+      if: ${{ inputs.nodeVersion != '0' }}
+      uses: actions/setup-node@1d0ff469b7ec7b3cb9d8673fde0c81c44821de2a # v4.2.0
+      with:
+        node-version: ${{ inputs.nodeVersion }}
+        cache: npm
+    - name: Log in to registry
+      if: ${{ inputs.registryPassword != '' }}
+      uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+      with:
+        registry: ${{ inputs.registry }}
+        username: ${{ inputs.registryUser || github.actor }}
+        password: ${{ inputs.registryPassword }}
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+    - name: Run build command
+      shell: bash
+      env:
+        BUILD_COMMAND: ${{ inputs.buildCommand }}
+      run: bash -eo pipefail -c "$BUILD_COMMAND"
+    - name: Build and push image
+      if: ${{ inputs.push == 'true' }}
+      shell: bash
+      env:
+        IMAGE: ${{ steps.meta.outputs.image }}
+        BUILD_ARGS: ${{ inputs.imageBuildArgs }}
+        DOCKER_SECRETS: ${{ inputs.dockerSecrets }}
+        ARCHITECTURE: ${{ inputs.architecture }}
+        DOCKER_FILE: ${{ inputs.dockerFile }}
+        BUILD_CONTEXT: ${{ inputs.context }}
+      run: |
+        args=()
+        while IFS= read -r line; do
+          [ -n "$line" ] && args+=(--build-arg "$line")
+        done <<< "$BUILD_ARGS"
+        while IFS= read -r line; do
+          [ -n "$line" ] && args+=(--secret "$line")
+        done <<< "$DOCKER_SECRETS"
+        docker buildx build \
+          --platform "linux/$ARCHITECTURE" \
+          --file "$DOCKER_FILE" \
+          --tag "$IMAGE" \
+          --push \
+          "${args[@]}" \
+          "$BUILD_CONTEXT"
+    - name: Build image locally
+      if: ${{ inputs.push != 'true' }}
+      shell: bash
+      env:
+        IMAGE: ${{ steps.meta.outputs.image }}
+        ARCHITECTURE: ${{ inputs.architecture }}
+        DOCKER_FILE: ${{ inputs.dockerFile }}
+        BUILD_CONTEXT: ${{ inputs.context }}
+      run: |
+        docker buildx build \
+          --platform "linux/$ARCHITECTURE" \
+          --file "$DOCKER_FILE" \
+          --tag "$IMAGE" \
+          --load \
+          "$BUILD_CONTEXT"

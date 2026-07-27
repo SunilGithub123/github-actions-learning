@@ -1,0 +1,19 @@
+name: Post job credential cleanup
+description: Remove credential files that can persist on self-hosted runners.
+runs:
+  using: composite
+  steps:
+    - name: Remove credential files
+      shell: bash
+      env:
+        DOCKER_CONFIG_FILE: .docker/config.json
+        KUBE_CONFIG_FILE: .kube/config
+        MAVEN_SETTINGS_FILE: .m2/settings.xml
+        NPM_CONFIG_FILE: .npmrc
+        AWS_CREDENTIALS_FILE: .aws/credentials
+      run: |
+        rm -f "$HOME/$DOCKER_CONFIG_FILE"
+        rm -f "$HOME/$KUBE_CONFIG_FILE"
+        rm -f "$HOME/$MAVEN_SETTINGS_FILE"
+        rm -f "$HOME/$NPM_CONFIG_FILE"
+        rm -f "$HOME/$AWS_CREDENTIALS_FILE"

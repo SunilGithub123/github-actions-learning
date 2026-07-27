@@ -1,0 +1,48 @@
+# Purpose: manually deploy a branch image to a development environment.
+# Inputs: repository, branch, dev target, and timeout.
+# Caller: run this workflow from the Actions tab.
+run-name: >-
+  ${{ github.event_name == 'pull_request'
+    && format('PR #{0}: {1}', github.event.pull_request.number, github.event.pull_request.title)
+    || github.event_name == 'issue_comment'
+    && format('Comment #{0}: {1}', github.event.issue.number, github.event.comment.body)
+    || format('{0} on {1}', github.workflow, github.ref_name) }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: Repository or image name.
+        type: string
+        required: true
+      branch:
+        description: Branch or image tag.
+        type: string
+        required: true
+      devstack:
+        description: Development target.
+        type: choice
+        options: [dev01, dev02, dev03, dev04]
+        required: true
+      timeout:
+        description: Rollout timeout in seconds.
+        type: string
+        default: '600'
+
+permissions: {}
+
+jobs:
+  deploy:
+    uses: ./.github/workflows/deploy-k8s.yml
+    # permissions: are set by the callee reusable
+    with:
+      environment: ${{ inputs.devstack }}
+      imageName: ${{ inputs.repo }}
+      imageTag: ${{ inputs.branch }}
+      namespace: ${{ inputs.devstack }}
+      timeout: ${{ inputs.timeout }}
+      awsAccountId: ${{ vars.AWS_ACCOUNT_ID }}
+      awsRegion: ${{ vars.AWS_REGION }}
+      roleName: ${{ vars.AWS_DEPLOY_ROLE }}
+      clusterName: ${{ vars.EKS_CLUSTER_NAME }}
+    secrets: inherit

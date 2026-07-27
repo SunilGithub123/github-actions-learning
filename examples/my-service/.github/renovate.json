@@ -1,0 +1,25 @@
+// Keeps this consumer repository current by opening dependency update PRs for
+// GitHub Actions, reusable shared workflows, Maven dependencies, and images.
+{
+  "extends": ["config:recommended", ":semanticCommits", ":dependencyDashboard"],
+  "enabledManagers": ["github-actions", "maven", "dockerfile", "docker-compose"],
+  "schedule": ["before 10am on monday"],
+  "packageRules": [
+    {
+      "description": "Keep first-party GitHub Actions on the latest release within the current major.",
+      "matchManagers": ["github-actions"],
+      "matchPackageNames": ["/^actions\\//"],
+      "groupName": "github actions",
+      "matchUpdateTypes": ["minor", "patch", "digest"],
+      "rangeStrategy": "bump"
+    },
+    {
+      "description": "Keep the shared workflow repo on the latest release within the current major.",
+      "matchManagers": ["github-actions"],
+      "matchPackageNames": ["my-org/shared-actions"],
+      "groupName": "shared actions",
+      "matchUpdateTypes": ["minor", "patch", "digest"],
+      "rangeStrategy": "bump"
+    }
+  ]
+}

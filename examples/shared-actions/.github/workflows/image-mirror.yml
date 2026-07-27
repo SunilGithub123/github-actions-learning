@@ -1,0 +1,76 @@
+# Purpose: copy one source image to one or more target image references.
+# Inputs: source image, target image list, source registry, and target registry.
+# Required secrets (from caller): sourceRegistryUser, sourceRegistryPassword, targetRegistryUser, targetRegistryPassword optional.
+# Caller: uses: my-org/shared-actions/.github/workflows/image-mirror.yml@v1
+run-name: >-
+  ${{ github.event_name == 'pull_request'
+    && format('PR #{0}: {1}', github.event.pull_request.number, github.event.pull_request.title)
+    || github.event_name == 'issue_comment'
+    && format('Comment #{0}: {1}', github.event.issue.number, github.event.comment.body)
+    || format('{0} on {1}', github.workflow, github.ref_name) }}
+
+on:
+  workflow_call:
+    inputs:
+      sourceImage:
+        type: string
+        required: true
+      targetImages:
+        type: string
+        required: true
+      sourceRegistry:
+        type: string
+        required: true
+      targetRegistry:
+        type: string
+        required: true
+    secrets:
+      sourceRegistryUser:
+        required: false
+      sourceRegistryPassword:
+        required: false
+      targetRegistryUser:
+        required: false
+      targetRegistryPassword:
+        required: false
+
+permissions: {}
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+      - name: Install regctl
+        uses: regclient/regctl-action@50e56e7b5f96eba52f6a92b9d5cbbcd3f4bd8e9c # v0.8.3
+      - name: Authenticate source registry
+        env:
+          REGISTRY: ${{ inputs.sourceRegistry }}
+          USERNAME: ${{ secrets.sourceRegistryUser || github.actor }}
+          PASSWORD: ${{ secrets.sourceRegistryPassword || github.token }}
+        run: regctl registry login "$REGISTRY" --user "$USERNAME" --pass-stdin <<< "$PASSWORD"
+      - name: Authenticate target registry
+        env:
+          REGISTRY: ${{ inputs.targetRegistry }}
+          USERNAME: ${{ secrets.targetRegistryUser || github.actor }}
+          PASSWORD: ${{ secrets.targetRegistryPassword || github.token }}
+        run: regctl registry login "$REGISTRY" --user "$USERNAME" --pass-stdin <<< "$PASSWORD"
+      - name: Copy image targets
+        env:
+          SOURCE_IMAGE: ${{ inputs.sourceImage }}
+          TARGET_IMAGES: ${{ inputs.targetImages }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r target; do
+            if [ -z "$target" ]; then
+              continue
+            fi
+            regctl image copy "$SOURCE_IMAGE" "$target"
+          done <<< "$TARGET_IMAGES"

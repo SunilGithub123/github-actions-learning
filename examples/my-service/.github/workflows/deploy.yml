@@ -1,0 +1,53 @@
+# Manually deploy a previously built my-service image to one Kubernetes
+# environment through the shared reusable workflow.
+#
+# Consumer repository setup:
+# - Create GitHub environments named dev01, dev02, dev03, dev04, staging, prod.
+# - Configure required deployment secrets on the repository or environments.
+# - Replace placeholder values such as <aws-account-id> and <registry> before use.
+name: Deploy
+
+run-name: >-
+  ${{ github.event_name == 'pull_request'
+    && format('PR #{0}: {1}', github.event.pull_request.number, github.event.pull_request.title)
+    || github.event_name == 'issue_comment'
+    && format('Comment #{0}: {1}', github.event.issue.number, github.event.comment.body)
+    || format('{0} on {1}', github.workflow, github.ref_name) }}
+
+permissions: {}
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment
+        required: true
+        type: choice
+        options:
+          - dev01
+          - dev02
+          - dev03
+          - dev04
+          - staging
+          - prod
+      imageTag:
+        description: Image tag to deploy, usually a git SHA or release tag
+        required: true
+        type: string
+
+jobs:
+  deploy:
+    name: Deploy ${{ inputs.environment }}
+    uses: my-org/shared-actions/.github/workflows/deploy-k8s.yml@v1
+    # permissions: are set by the callee reusable
+    with:
+      awsAccountId: <aws-account-id>
+      awsRegion: us-east-1
+      roleName: my-service-deployer
+      clusterName: my-cluster-${{ inputs.environment }}
+      imageName: <registry>/my-service
+      imageTag: ${{ inputs.imageTag }}
+      namespace: my-service-${{ inputs.environment }}
+      releaseName: my-service
+      valuesFile: helm/values-${{ inputs.environment }}.yaml
+    secrets: inherit

@@ -1,0 +1,286 @@
+# Required secrets (from caller):
+#   - REGISTRY_PASSWORD      (docker-comment-triggers)
+# Purpose: react to PR comments that request Docker image builds or preview deployments.
+# Inputs: image name, Dockerfile, build command, Java version, environment, and dev controls.
+# Caller: issue_comment workflow uses my-org/shared-actions/.github/workflows/docker-comment-triggers.yml@v1
+run-name: >-
+  ${{ github.event_name == 'pull_request'
+    && format('PR #{0}: {1}', github.event.pull_request.number, github.event.pull_request.title)
+    || github.event_name == 'issue_comment'
+    && format('Comment #{0}: {1}', github.event.issue.number, github.event.comment.body)
+    || format('{0} on {1}', github.workflow, github.ref_name) }}
+
+permissions: {}
+on:
+  workflow_call:
+    inputs:
+      imageName:
+        type: string
+        required: true
+      dockerFile:
+        type: string
+        default: Dockerfile
+      context:
+        type: string
+        default: .
+      buildCommand:
+        type: string
+        required: true
+      javaVersion:
+        type: string
+        default: '21'
+      environment:
+        type: string
+        default: dev01
+      devstack-enabled:
+        type: boolean
+        default: true
+      registry:
+        type: string
+        default: ghcr.io/my-org
+      timeout:
+        description: Deployment timeout in seconds, forwarded to helm --timeout.
+        type: string
+        default: '600'
+      callerGuarded:
+        description: Set true when the caller has already if-guarded on a specific comment phrase. Skips internal regex detection and honours the environment input as-is.
+        type: boolean
+        default: false
+      awsAccountId:
+        type: string
+        required: false
+      awsRegion:
+        type: string
+        default: us-east-1
+      roleName:
+        type: string
+        required: false
+      clusterName:
+        type: string
+        required: false
+    secrets:
+      registryUser:
+        required: false
+      registryPassword:
+        required: false
+
+jobs:
+  authorize:
+    if: ${{ github.event.issue.pull_request }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+      issues: write
+    outputs:
+      allowed: ${{ steps.gate.outputs.allowed }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+      - name: Checkout shared-actions (self)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: my-org/shared-actions
+          ref: v1
+          path: .shared-actions
+      - id: gate
+        uses: ./.shared-actions/action-authorize-comment
+        with:
+          githubToken: ${{ secrets.GITHUB_TOKEN }}
+
+  detect:
+    needs: [authorize]
+    if: ${{ needs.authorize.outputs.allowed == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      matched: ${{ steps.detect.outputs.matched }}
+      deploy_env: ${{ steps.detect.outputs.deploy_env }}
+      build: ${{ steps.detect.outputs.build }}
+      head_sha: ${{ steps.detect.outputs.head_sha }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+      - name: Detect requested action
+        id: detect
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        env:
+          CALLER_GUARDED: ${{ inputs.callerGuarded }}
+          CALLER_ENV: ${{ inputs.environment }}
+        with:
+          script: |
+            const body = (context.payload.comment?.body || '').toLowerCase();
+            const guarded = process.env.CALLER_GUARDED === 'true';
+            const deployMatch = body.match(/deploy\s+(dev0[1-4]|staging|uat|prod)\b/);
+            let deployEnv = deployMatch ? deployMatch[1] : '';
+            let build = body.includes('docker push') || Boolean(deployMatch);
+            if (guarded) {
+              // Caller has already if-guarded on a specific phrase.
+              // Trust the caller's environment input and always build+deploy.
+              deployEnv = process.env.CALLER_ENV || deployEnv;
+              build = true;
+            }
+            let headSha = context.sha;
+            if (context.payload.issue?.pull_request) {
+              const pull = await github.rest.pulls.get({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: context.payload.issue.number
+              });
+              headSha = pull.data.head.sha;
+            }
+            core.setOutput('matched', build ? 'true' : 'false');
+            core.setOutput('build', build ? 'true' : 'false');
+            core.setOutput('deploy_env', deployEnv);
+            core.setOutput('head_sha', headSha);
+  initial-comment:
+    needs: [authorize, detect]
+    if: ${{ needs.authorize.outputs.allowed == 'true' && needs.detect.outputs.matched == 'true' && github.event.issue.pull_request }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      issues: write
+      pull-requests: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+      - name: Update build start comment
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        with:
+          script: |
+            const current = await github.rest.issues.getComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              comment_id: context.payload.comment.id
+            });
+            const marker = ':whale: Building Docker image...';
+            const body = current.data.body.match(/^:whale:.*$/m)
+              ? current.data.body.replace(/^:whale:.*$/m, marker)
+              : `${marker}\n\n${current.data.body}`;
+            await github.rest.issues.updateComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              comment_id: context.payload.comment.id,
+              body
+            });
+  build:
+    needs: [authorize, detect, initial-comment]
+    if: ${{ needs.authorize.outputs.allowed == 'true' && needs.detect.outputs.build == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+      issues: write
+      pull-requests: read
+    outputs:
+      image: ${{ steps.build.outputs.image }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+      - name: Build requested image
+        id: build
+        uses: my-org/shared-actions/action-build-docker@v1
+        with:
+          sha: ${{ needs.detect.outputs.head_sha }}
+          imageName: ${{ inputs.imageName }}
+          dockerFile: ${{ inputs.dockerFile }}
+          context: ${{ inputs.context }}
+          buildCommand: ${{ inputs.buildCommand }}
+          push: 'true'
+          architecture: amd64
+          javaVersion: ${{ inputs.javaVersion }}
+          registry: ${{ inputs.registry }}
+          registryUser: ${{ secrets.registryUser || github.actor }}
+          registryPassword: ${{ secrets.registryPassword || github.token }}
+      - name: Update build success comment
+        if: ${{ success() && github.event.issue.pull_request }}
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        env:
+          BUILT_IMAGE: ${{ steps.build.outputs.image }}
+        with:
+          script: |
+            const current = await github.rest.issues.getComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              comment_id: context.payload.comment.id
+            });
+            const marker = `:white_check_mark: Pushed image: \`${process.env.BUILT_IMAGE}\``;
+            const body = current.data.body.match(/^:whale:.*$/m)
+              ? current.data.body.replace(/^:whale:.*$/m, marker)
+              : `${current.data.body}\n\n${marker}`;
+            await github.rest.issues.updateComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              comment_id: context.payload.comment.id,
+              body
+            });
+      - name: Update build failure comment
+        if: ${{ failure() && github.event.issue.pull_request }}
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        env:
+          BUILT_IMAGE: ${{ steps.build.outputs.image }}
+        with:
+          script: |
+            const current = await github.rest.issues.getComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              comment_id: context.payload.comment.id
+            });
+            const marker = ':red_circle: Docker image build failed.';
+            const body = current.data.body.match(/^:whale:.*$/m)
+              ? current.data.body.replace(/^:whale:.*$/m, marker)
+              : `${current.data.body}\n\n${marker}`;
+            await github.rest.issues.updateComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              comment_id: context.payload.comment.id,
+              body
+            });
+  deploy:
+    needs: [authorize, detect, build]
+    if: ${{ needs.authorize.outputs.allowed == 'true' && needs.detect.outputs.deploy_env != '' && (needs.detect.outputs.deploy_env == 'staging' || inputs.devstack-enabled) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ${{ needs.detect.outputs.deploy_env || inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Authenticate to AWS
+        if: ${{ inputs.awsAccountId != '' && inputs.roleName != '' }}
+        uses: my-org/shared-actions/action-aws-auth@v1
+        with:
+          awsAccountId: ${{ inputs.awsAccountId }}
+          awsRegion: ${{ inputs.awsRegion }}
+          roleName: ${{ inputs.roleName }}
+      - name: Update kubeconfig
+        if: ${{ inputs.clusterName != '' }}
+        env:
+          CLUSTER_NAME: ${{ inputs.clusterName }}
+          AWS_REGION: ${{ inputs.awsRegion }}
+        run: aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$AWS_REGION"
+      - name: Deploy image
+        env:
+          TARGET_ENV: ${{ needs.detect.outputs.deploy_env || inputs.environment }}
+          DEPLOY_TIMEOUT: ${{ inputs.timeout }}
+          BUILT_IMAGE: ${{ needs.build.outputs.image }}
+        run: |
+          echo "Deploy $BUILT_IMAGE to $TARGET_ENV (timeout ${DEPLOY_TIMEOUT}s)"

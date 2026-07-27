@@ -1,0 +1,107 @@
+# Required secrets (from caller):
+#   - PULUMI_ACCESS_TOKEN    (pulumi-*)
+# Optional secrets:
+#   - NPM_TOKEN              (setup-node)
+# Purpose: run Pulumi preview with OIDC cloud auth and publish the diff on pull requests.
+# Inputs: stack name, working directory, Pulumi version, Node version, and role details.
+# Caller: uses: my-org/shared-actions/.github/workflows/pulumi-plan.yml@v1
+run-name: >-
+  ${{ github.event_name == 'pull_request'
+    && format('PR #{0}: {1}', github.event.pull_request.number, github.event.pull_request.title)
+    || github.event_name == 'issue_comment'
+    && format('Comment #{0}: {1}', github.event.issue.number, github.event.comment.body)
+    || format('{0} on {1}', github.workflow, github.ref_name) }}
+
+permissions: {}
+on:
+  workflow_call:
+    inputs:
+      stackName:
+        type: string
+        required: true
+      workDir:
+        type: string
+        default: infra
+      pulumiVersion:
+        type: string
+        default: latest
+      nodeVersion:
+        type: string
+        default: '20'
+      awsAccountId:
+        type: string
+        required: true
+      awsRegion:
+        type: string
+        default: us-east-1
+      roleName:
+        type: string
+        required: true
+    secrets:
+      PULUMI_ACCESS_TOKEN:
+        required: true
+
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.event.pull_request.head.sha || github.sha }}-pulumi-plan
+      cancel-in-progress: true
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install Pulumi
+        uses: my-org/shared-actions/action-install-pulumi@v1
+        with:
+          pulumiVersion: ${{ inputs.pulumiVersion }}
+          nodeVersion: ${{ inputs.nodeVersion }}
+      - name: Authenticate to AWS
+        uses: my-org/shared-actions/action-aws-auth@v1
+        with:
+          awsAccountId: ${{ inputs.awsAccountId }}
+          awsRegion: ${{ inputs.awsRegion }}
+          roleName: ${{ inputs.roleName }}
+      - name: Select stack
+        working-directory: ${{ inputs.workDir }}
+        env:
+          PULUMI_ACCESS_TOKEN: ${{ secrets.PULUMI_ACCESS_TOKEN }}
+          STACK_NAME: ${{ inputs.stackName }}
+        run: pulumi stack select "$STACK_NAME"
+      - name: Run Pulumi preview
+        id: preview
+        working-directory: ${{ inputs.workDir }}
+        env:
+          PULUMI_ACCESS_TOKEN: ${{ secrets.PULUMI_ACCESS_TOKEN }}
+        run: |
+          set +e
+          output="$(pulumi preview --diff 2>&1)"
+          status=$?
+          {
+            echo 'diff<<PULUMI_DIFF'
+            printf '%s\n' "$output"
+            echo 'PULUMI_DIFF'
+          } >> "$GITHUB_OUTPUT"
+          exit "$status"
+      - name: Comment Pulumi diff
+        if: ${{ github.event.pull_request }}
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        env:
+          PREVIEW_DIFF: ${{ steps.preview.outputs.diff }}
+        with:
+          script: |
+            const diff = process.env.PREVIEW_DIFF.slice(0, 60000);
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: `### Pulumi preview\n\n\`\`\`\n${diff}\n\`\`\``
+            });

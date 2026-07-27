@@ -1,0 +1,209 @@
+# Purpose: react to PR comments and fan out into per-(environment x artifact) jobs.
+#
+# Supported commands (post any of these as a PR comment):
+#   deploy dev01 | deploy dev02 | deploy dev03 | deploy dev04
+#   deploy staging
+#   deploy uat
+#   deploy prod              (requires reviewer approval via the "prod" environment)
+#   docker push              (builds and pushes every artifact for this repo)
+#
+# Design: one caller job per (comment-phrase x artifact) combination. Each job
+# owns its own `if: contains(...)` guard and passes `callerGuarded: true` so the
+# shared reusable skips its internal regex detection and trusts the environment
+# input we pass in. This is the "fan-out" pattern - see docs/12-pr-comment-triggers.md.
+
+name: PR Comment Triggers
+
+run-name: >-
+  ${{ github.event_name == 'pull_request'
+    && format('PR #{0}: {1}', github.event.pull_request.number, github.event.pull_request.title)
+    || github.event_name == 'issue_comment'
+    && format('Comment #{0}: {1}', github.event.issue.number, github.event.comment.body)
+    || format('{0} on {1}', github.workflow, github.ref_name) }}
+
+concurrency:
+  # issue_comment payload has no head.sha; key on PR number so concurrent
+  # comments on different PRs don't kill each other.
+  group: comment-${{ github.event.issue.number || github.run_id }}
+  cancel-in-progress: true
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  authorize:
+    if: ${{ github.event.issue.pull_request }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+      issues: write
+    outputs:
+      allowed: ${{ steps.gate.outputs.allowed }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+      - name: Checkout shared-actions
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: my-org/shared-actions
+          ref: v1
+          path: .shared-actions
+      - id: gate
+        uses: ./.shared-actions/action-authorize-comment
+        with:
+          githubToken: ${{ secrets.GITHUB_TOKEN }}
+
+  # ---- deploy <env> commands ------------------------------------------------
+  deploy-dev01:
+    needs: [authorize]
+    if: ${{ needs.authorize.outputs.allowed == 'true' && github.event.issue.pull_request && contains(github.event.comment.body, 'deploy dev01') }}
+    uses: my-org/shared-actions/.github/workflows/docker-comment-triggers.yml@v1
+    with:
+      imageName: 'my-service'
+      dockerFile: './Dockerfile'
+      context: '.'
+      buildCommand: 'mvn -B -T1C -U clean install -DskipTests=true'
+      javaVersion: '21'
+      environment: 'dev01'
+      timeout: '600'
+      callerGuarded: true
+    secrets: inherit
+
+  deploy-dev02:
+    needs: [authorize]
+    if: ${{ needs.authorize.outputs.allowed == 'true' && github.event.issue.pull_request && contains(github.event.comment.body, 'deploy dev02') }}
+    uses: my-org/shared-actions/.github/workflows/docker-comment-triggers.yml@v1
+    with:
+      imageName: 'my-service'
+      dockerFile: './Dockerfile'
+      context: '.'
+      buildCommand: 'mvn -B -T1C -U clean install -DskipTests=true'
+      javaVersion: '21'
+      environment: 'dev02'
+      timeout: '600'
+      callerGuarded: true
+    secrets: inherit
+
+  deploy-dev03:
+    needs: [authorize]
+    if: ${{ needs.authorize.outputs.allowed == 'true' && github.event.issue.pull_request && contains(github.event.comment.body, 'deploy dev03') }}
+    uses: my-org/shared-actions/.github/workflows/docker-comment-triggers.yml@v1
+    with:
+      imageName: 'my-service'
+      dockerFile: './Dockerfile'
+      context: '.'
+      buildCommand: 'mvn -B -T1C -U clean install -DskipTests=true'
+      javaVersion: '21'
+      environment: 'dev03'
+      timeout: '600'
+      callerGuarded: true
+    secrets: inherit
+
+  deploy-dev04:
+    needs: [authorize]
+    if: ${{ needs.authorize.outputs.allowed == 'true' && github.event.issue.pull_request && contains(github.event.comment.body, 'deploy dev04') }}
+    uses: my-org/shared-actions/.github/workflows/docker-comment-triggers.yml@v1
+    with:
+      imageName: 'my-service'
+      dockerFile: './Dockerfile'
+      context: '.'
+      buildCommand: 'mvn -B -T1C -U clean install -DskipTests=true'
+      javaVersion: '21'
+      environment: 'dev04'
+      timeout: '600'
+      callerGuarded: true
+    secrets: inherit
+
+  deploy-staging:
+    needs: [authorize]
+    if: ${{ needs.authorize.outputs.allowed == 'true' && github.event.issue.pull_request && contains(github.event.comment.body, 'deploy staging') }}
+    uses: my-org/shared-actions/.github/workflows/docker-comment-triggers.yml@v1
+    with:
+      imageName: 'my-service'
+      dockerFile: './Dockerfile'
+      context: '.'
+      buildCommand: 'mvn -B -T1C -U clean install -DskipTests=true'
+      javaVersion: '21'
+      environment: 'staging'
+      timeout: '900'
+      callerGuarded: true
+    secrets: inherit
+
+  deploy-uat:
+    needs: [authorize]
+    if: ${{ needs.authorize.outputs.allowed == 'true' && github.event.issue.pull_request && contains(github.event.comment.body, 'deploy uat') }}
+    uses: my-org/shared-actions/.github/workflows/docker-comment-triggers.yml@v1
+    with:
+      imageName: 'my-service'
+      dockerFile: './Dockerfile'
+      context: '.'
+      buildCommand: 'mvn -B -T1C -U clean install -DskipTests=true'
+      javaVersion: '21'
+      environment: 'uat'
+      timeout: '900'
+      callerGuarded: true
+    secrets: inherit
+
+  deploy-prod:
+    needs: [authorize]
+    if: ${{ needs.authorize.outputs.allowed == 'true' && github.event.issue.pull_request && contains(github.event.comment.body, 'deploy prod') }}
+    uses: my-org/shared-actions/.github/workflows/docker-comment-triggers.yml@v1
+    with:
+      imageName: 'my-service'
+      dockerFile: './Dockerfile'
+      context: '.'
+      buildCommand: 'mvn -B -T1C -U clean install -DskipTests=true'
+      javaVersion: '21'
+      environment: 'prod'
+      timeout: '1200'
+      callerGuarded: true
+    secrets: inherit
+
+  # ---- docker push (multi-artifact fan-out) ---------------------------------
+  # `docker push` in a PR comment fans out into one job per artifact in this
+  # repo. This service has a single image; the two commented jobs below show
+  # the pattern for repos that also ship a database migration and a batch
+  # script image alongside the main service. Uncomment + point to the real
+  # subproject Dockerfile when you add them.
+
+  docker-push-app:
+    needs: [authorize]
+    if: ${{ needs.authorize.outputs.allowed == 'true' && github.event.issue.pull_request && contains(github.event.comment.body, 'docker push') }}
+    uses: my-org/shared-actions/.github/workflows/docker-comment-triggers.yml@v1
+    with:
+      imageName: 'my-service'
+      dockerFile: './Dockerfile'
+      context: '.'
+      buildCommand: 'mvn -B -T1C -U clean install -DskipTests=true'
+      javaVersion: '21'
+      callerGuarded: true
+    secrets: inherit
+
+  # docker-push-migration:
+  #   if: ${{ github.event.issue.pull_request && contains(github.event.comment.body, 'docker push') }}
+  #   uses: my-org/shared-actions/.github/workflows/docker-comment-triggers.yml@v1
+  #   with:
+  #     imageName: 'my-service-migration'
+  #     dockerFile: './migration/Dockerfile'
+  #     context: './migration'
+  #     buildCommand: 'mvn package -pl migration -DskipTests=true'
+  #     javaVersion: '21'
+  #     callerGuarded: true
+  #   secrets: inherit
+
+  # docker-push-bi:
+  #   if: ${{ github.event.issue.pull_request && contains(github.event.comment.body, 'docker push') }}
+  #   uses: my-org/shared-actions/.github/workflows/docker-comment-triggers.yml@v1
+  #   with:
+  #     imageName: 'my-service-bi'
+  #     dockerFile: './scripts/bi/Dockerfile'
+  #     context: './scripts/bi'
+  #     buildCommand: 'echo "No build command needed for static bi scripts"'
+  #     callerGuarded: true
+  #   secrets: inherit

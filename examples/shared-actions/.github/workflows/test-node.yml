@@ -1,0 +1,97 @@
+# Purpose: run Node.js tests with optional Docker Compose dependencies.
+# Inputs: Node version, test command, install command, working directory, runner, artifacts, and Compose controls.
+# Required secrets (from caller): NPM_TOKEN optional.
+# Caller: uses: my-org/shared-actions/.github/workflows/test-node.yml@v1
+run-name: >-
+  ${{ github.event_name == 'pull_request'
+    && format('PR #{0}: {1}', github.event.pull_request.number, github.event.pull_request.title)
+    || github.event_name == 'issue_comment'
+    && format('Comment #{0}: {1}', github.event.issue.number, github.event.comment.body)
+    || format('{0} on {1}', github.workflow, github.ref_name) }}
+
+on:
+  workflow_call:
+    inputs:
+      nodeVersion:
+        type: string
+        default: '20'
+      testCommand:
+        type: string
+        default: npm test
+      installCommand:
+        type: string
+        default: npm ci
+      workDir:
+        type: string
+        default: .
+      runner:
+        type: string
+        default: '["ubuntu-latest"]'
+      artifactName:
+        type: string
+        default: node-test-results
+      useCompose:
+        type: boolean
+        default: false
+      composeCommand:
+        type: string
+        default: docker compose -f docker-compose.yml
+    secrets:
+      NPM_TOKEN:
+        required: false
+
+permissions: {}
+
+jobs:
+  test:
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.event.pull_request.head.sha || github.sha }}-node-test
+      cancel-in-progress: true
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Set up Node.js
+        uses: my-org/shared-actions/action-setup-node@v1
+        with:
+          nodeVersion: ${{ inputs.nodeVersion }}
+          npmToken: ${{ secrets.NPM_TOKEN || '' }}
+      - name: Install dependencies
+        working-directory: ${{ inputs.workDir }}
+        env:
+          INSTALL_COMMAND: ${{ inputs.installCommand }}
+        run: bash -eo pipefail -c "$INSTALL_COMMAND"
+      - name: Pull Compose services
+        if: ${{ inputs.useCompose }}
+        working-directory: ${{ inputs.workDir }}
+        env:
+          COMPOSE_COMMAND: ${{ inputs.composeCommand }}
+        run: bash -eo pipefail -c "$COMPOSE_COMMAND pull"
+      - name: Start Compose services
+        if: ${{ inputs.useCompose }}
+        working-directory: ${{ inputs.workDir }}
+        env:
+          COMPOSE_COMMAND: ${{ inputs.composeCommand }}
+        run: bash -eo pipefail -c "$COMPOSE_COMMAND up -d"
+      - name: Run Node.js tests
+        working-directory: ${{ inputs.workDir }}
+        env:
+          TEST_COMMAND: ${{ inputs.testCommand }}
+        run: bash -eo pipefail -c "$TEST_COMMAND"
+      - name: Upload reports and coverage
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ inputs.artifactName }}
+          if-no-files-found: warn
+          path: |
+            ${{ inputs.workDir }}/junit.xml
+            ${{ inputs.workDir }}/coverage/

@@ -1,0 +1,50 @@
+# Purpose: test this shared workflow repository on pull requests.
+# Inputs: none; it runs actionlint plus small reusable workflow checks.
+# Caller: pull requests in this repository.
+run-name: >-
+  ${{ github.event_name == 'pull_request'
+    && format('PR #{0}: {1}', github.event.pull_request.number, github.event.pull_request.title)
+    || github.event_name == 'issue_comment'
+    && format('Comment #{0}: {1}', github.event.issue.number, github.event.comment.body)
+    || format('{0} on {1}', github.workflow, github.ref_name) }}
+
+permissions: {}
+
+on:
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  actionlint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install and run actionlint
+        env:
+          ACTIONLINT_VERSION: 1.7.4
+          ACTIONLINT_SHA256: fc0a6886bbb9a23a39eeec4b176193cadb54ddbe77cdbb19b637933919545395
+        run: |
+          curl -sSfL "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" -o "actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          cat > "actionlint_${ACTIONLINT_VERSION}_linux_amd64.sum" <<EOF
+          ${ACTIONLINT_SHA256}  actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz
+          EOF
+          sha256sum -c "actionlint_${ACTIONLINT_VERSION}_linux_amd64.sum"
+          tar -xzf "actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" actionlint
+          ./actionlint .github/workflows/*.yml
+  maven-smoke:
+    uses: ./.github/workflows/test-java-mvn.yml
+    # permissions: are set by the callee reusable
+    with:
+      testCommand: echo Maven reusable workflow smoke test
+      runner: '["ubuntu-latest"]'
+      artifactName: selftest-maven
+    secrets: inherit

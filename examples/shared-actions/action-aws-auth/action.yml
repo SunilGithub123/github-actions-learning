@@ -1,0 +1,47 @@
+name: Authenticate to AWS
+description: Configure AWS credentials by assuming an OIDC role.
+inputs:
+  awsAccountId:
+    description: AWS account id.
+    required: true
+  awsRegion:
+    description: AWS region.
+    default: us-east-1
+  roleName:
+    description: Role name to assume with OIDC.
+    required: true
+  roleSessionName:
+    description: Optional STS session name; defaults to run id and job name.
+    required: false
+    default: ''
+outputs:
+  account-id:
+    description: AWS account id used for authentication.
+    value: ${{ steps.metadata.outputs.account-id }}
+  region:
+    description: AWS region used for authentication.
+    value: ${{ steps.metadata.outputs.region }}
+  role:
+    description: Full role ARN assumed by the action.
+    value: ${{ steps.metadata.outputs.role }}
+runs:
+  using: composite
+  steps:
+    - name: Resolve AWS auth metadata
+      id: metadata
+      shell: bash
+      env:
+        ACCOUNT_ID: ${{ inputs.awsAccountId }}
+        REGION: ${{ inputs.awsRegion }}
+        ROLE_NAME: ${{ inputs.roleName }}
+      run: |
+        role="arn:aws:iam::${ACCOUNT_ID}:role/${ROLE_NAME}"
+        echo "account-id=${ACCOUNT_ID}" >> "$GITHUB_OUTPUT"
+        echo "region=${REGION}" >> "$GITHUB_OUTPUT"
+        echo "role=${role}" >> "$GITHUB_OUTPUT"
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@b47578312673ae6fa5b5096b330d9fbac3d116df # v4.2.1
+      with:
+        aws-region: ${{ inputs.awsRegion }}
+        role-to-assume: ${{ steps.metadata.outputs.role }}
+        role-session-name: ${{ inputs.roleSessionName != '' && inputs.roleSessionName || format('{0}-{1}', github.run_id, github.job) }}

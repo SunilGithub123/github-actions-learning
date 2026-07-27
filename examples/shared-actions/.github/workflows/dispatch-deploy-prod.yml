@@ -1,0 +1,38 @@
+# Purpose: manually deploy a versioned image to production with environment approval.
+# Inputs: service name and version image tag.
+# Caller: run this workflow from the Actions tab.
+run-name: >-
+  ${{ github.event_name == 'pull_request'
+    && format('PR #{0}: {1}', github.event.pull_request.number, github.event.pull_request.title)
+    || github.event_name == 'issue_comment'
+    && format('Comment #{0}: {1}', github.event.issue.number, github.event.comment.body)
+    || format('{0} on {1}', github.workflow, github.ref_name) }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      service:
+        description: Service or image name.
+        type: string
+        required: true
+      version:
+        description: Image tag to deploy.
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  deploy:
+    uses: ./.github/workflows/deploy-k8s.yml
+    # permissions: are set by the callee reusable
+    with:
+      environment: prod
+      imageName: ${{ inputs.service }}
+      imageTag: ${{ inputs.version }}
+      namespace: prod
+      awsAccountId: ${{ vars.AWS_ACCOUNT_ID }}
+      awsRegion: ${{ vars.AWS_REGION }}
+      roleName: ${{ vars.AWS_DEPLOY_ROLE }}
+      clusterName: ${{ vars.EKS_CLUSTER_NAME }}
+    secrets: inherit

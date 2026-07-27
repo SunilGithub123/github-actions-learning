@@ -1,0 +1,66 @@
+# Required secrets (from caller):
+#   - none
+# Purpose: prepare and perform a Maven release.
+# Inputs: release version, next development version, and Java version.
+# Caller: uses: my-org/shared-actions/.github/workflows/mvn-release.yml@v1
+run-name: >-
+  ${{ github.event_name == 'pull_request'
+    && format('PR #{0}: {1}', github.event.pull_request.number, github.event.pull_request.title)
+    || github.event_name == 'issue_comment'
+    && format('Comment #{0}: {1}', github.event.issue.number, github.event.comment.body)
+    || format('{0} on {1}', github.workflow, github.ref_name) }}
+
+permissions: {}
+on:
+  workflow_call:
+    inputs:
+      releaseVersion:
+        type: string
+        required: true
+      developmentVersion:
+        type: string
+        required: true
+      javaVersion:
+        type: string
+        default: '21'
+    secrets:
+      ghToken:
+        required: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.ghToken || github.token }}
+      - name: Set up Java and Maven
+        uses: my-org/shared-actions/action-setup-java@v1
+        with:
+          javaVersion: ${{ inputs.javaVersion }}
+          ghToken: ${{ secrets.ghToken || github.token }}
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - name: Run Maven release
+        env:
+          RELEASE_VERSION: ${{ inputs.releaseVersion }}
+          DEVELOPMENT_VERSION: ${{ inputs.developmentVersion }}
+        run: |
+          mvn -B release:prepare release:perform \
+            -DreleaseVersion="$RELEASE_VERSION" \
+            -DdevelopmentVersion="$DEVELOPMENT_VERSION" \
+            -DpushChanges=true
+      - name: Push tags
+        run: git push --follow-tags

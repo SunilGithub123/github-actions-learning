@@ -1,0 +1,55 @@
+# Required secrets (from caller):
+#   - none
+# Purpose: validate Helm chart rendering and Kubernetes client-side schema checks.
+# Inputs: none.
+# Caller: uses: my-org/shared-actions/.github/workflows/helm-validate.yml@v1
+run-name: >-
+  ${{ github.event_name == 'pull_request'
+    && format('PR #{0}: {1}', github.event.pull_request.number, github.event.pull_request.title)
+    || github.event_name == 'issue_comment'
+    && format('Comment #{0}: {1}', github.event.issue.number, github.event.comment.body)
+    || format('{0} on {1}', github.workflow, github.ref_name) }}
+
+permissions: {}
+on:
+  workflow_call:
+
+jobs:
+  helm-validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.event.pull_request.head.sha || github.sha }}-helm
+      cancel-in-progress: true
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Lint Helm chart
+        run: helm lint helm/
+      - name: Install kubeconform
+        env:
+          KUBECONFORM_VERSION: v0.6.7
+          KUBECONFORM_SHA256: 95f14e87aa28c09d5941f11bd024c1d02fdc0303ccaa23f61cef67bc92619d73
+        run: |
+          set -euo pipefail
+          curl -fsSLo kubeconform-linux-amd64.tar.gz "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
+          echo "${KUBECONFORM_SHA256}  kubeconform-linux-amd64.tar.gz" | sha256sum -c -
+          tar -xzf kubeconform-linux-amd64.tar.gz kubeconform
+          chmod +x kubeconform
+          mkdir -p "$HOME/.local/bin"
+          mv kubeconform "$HOME/.local/bin/kubeconform"
+          rm kubeconform-linux-amd64.tar.gz
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Render and validate Helm chart
+        run: |
+          set -euo pipefail
+          mkdir -p .rendered
+          helm template helm/ > .rendered/manifests.yaml
+          kubectl --dry-run=client apply -f .rendered/manifests.yaml
+          kubeconform -strict -summary .rendered/manifests.yaml

@@ -1,0 +1,21 @@
+name: Install Pulumi
+description: Install Pulumi CLI and Node.js.
+inputs:
+  pulumiVersion:
+    description: Pulumi CLI version.
+    default: latest
+  nodeVersion:
+    description: Node.js version.
+    default: '20'
+runs:
+  using: composite
+  steps:
+    - name: Install Pulumi CLI
+      uses: pulumi/actions@8582a9e8cc630786854029b4e09281acd6794b58 # v6.6.1
+      with:
+        pulumi-version: ${{ inputs.pulumiVersion }}
+    - name: Set up Node.js
+      uses: actions/setup-node@1d0ff469b7ec7b3cb9d8673fde0c81c44821de2a # v4.2.0
+      with:
+        node-version: ${{ inputs.nodeVersion }}
+        cache: npm

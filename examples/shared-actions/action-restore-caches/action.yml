@@ -1,0 +1,32 @@
+name: Restore dependency caches
+description: Restore Maven and Node dependency caches.
+inputs:
+  cache_key_input:
+    description: Glob or file path used to compute the cache key hash.
+    required: true
+  extraPaths:
+    description: Optional additional cache paths, one per line.
+    required: false
+    default: ''
+  cacheKeyPrefix:
+    description: Cache key namespace. Defaults to the calling repository.
+    required: false
+    default: ''
+outputs:
+  cache-hit:
+    description: Whether an exact cache entry was restored.
+    value: ${{ steps.restore.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - name: Restore caches
+      id: restore
+      uses: actions/cache/restore@d4323d4df104b026a6aa633fdb11d772146be0bf # v4.2.2
+      with:
+        path: |
+          ~/.m2/repository
+          node_modules
+          ${{ inputs.extraPaths }}
+        key: ${{ inputs.cacheKeyPrefix || github.repository }}-${{ runner.os }}-deps-${{ hashFiles(inputs.cache_key_input) }}
+        restore-keys: |
+          ${{ inputs.cacheKeyPrefix || github.repository }}-${{ runner.os }}-deps-

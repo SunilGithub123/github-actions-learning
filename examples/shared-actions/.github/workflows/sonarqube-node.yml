@@ -1,0 +1,73 @@
+# Purpose: run a SonarQube scan for a Node.js project after test artifacts are available.
+# Inputs: Node version, artifact name, working directory, Sonar host URL, and project key.
+# Required secrets (from caller): SONAR_TOKEN.
+# Caller: uses: my-org/shared-actions/.github/workflows/sonarqube-node.yml@v1
+run-name: >-
+  ${{ github.event_name == 'pull_request'
+    && format('PR #{0}: {1}', github.event.pull_request.number, github.event.pull_request.title)
+    || github.event_name == 'issue_comment'
+    && format('Comment #{0}: {1}', github.event.issue.number, github.event.comment.body)
+    || format('{0} on {1}', github.workflow, github.ref_name) }}
+
+on:
+  workflow_call:
+    inputs:
+      nodeVersion:
+        type: string
+        default: '20'
+      artifactName:
+        type: string
+        default: node-test-results
+      workDir:
+        type: string
+        default: .
+      sonarHostUrl:
+        type: string
+        default: https://sonarcloud.io
+      projectKey:
+        type: string
+        required: true
+    secrets:
+      SONAR_TOKEN:
+        required: true
+
+permissions: {}
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.event.pull_request.head.sha || github.sha }}-sonarqube-node
+      cancel-in-progress: true
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Set up Node.js
+        uses: my-org/shared-actions/action-setup-node@v1
+        with:
+          nodeVersion: ${{ inputs.nodeVersion }}
+      - name: Download test artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ inputs.artifactName }}
+          path: ${{ inputs.workDir }}
+      - name: Run SonarQube scan
+        working-directory: ${{ inputs.workDir }}
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          PROJECT_KEY: ${{ inputs.projectKey }}
+          SONAR_HOST_URL: ${{ inputs.sonarHostUrl }}
+        run: |
+          npx sonar-scanner \
+            -Dsonar.projectKey="$PROJECT_KEY" \
+            -Dsonar.host.url="$SONAR_HOST_URL" \
+            -Dsonar.token="$SONAR_TOKEN" \
+            -Dsonar.javascript.lcov.reportPaths=coverage/lcov.info

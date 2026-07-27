@@ -1,0 +1,77 @@
+name: 'Authorize PR-comment trigger'
+description: >-
+  Gate on issue_comment events: verify commenter has an accepted
+  association AND (optionally) write permission on the repo.
+inputs:
+  githubToken:
+    description: 'Token with pull-requests:read and issues:write scopes'
+    required: true
+  allowedAssociations:
+    description: >-
+      Comma-separated list of author_association values allowed to trigger.
+      Default: OWNER,MEMBER,COLLABORATOR (excludes CONTRIBUTOR / NONE / FIRST_TIMER).
+    required: false
+    default: 'OWNER,MEMBER,COLLABORATOR'
+  requireWritePermission:
+    description: >-
+      If 'true', also require the commenter has repo permission >= write.
+    required: false
+    default: 'true'
+outputs:
+  allowed:
+    description: '"true" if commenter is authorized, else the composite fails.'
+    value: ${{ steps.gate.outputs.allowed }}
+runs:
+  using: composite
+  steps:
+    - id: gate
+      uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+      env:
+        ALLOWED_ASSOCIATIONS: ${{ inputs.allowedAssociations }}
+        REQUIRE_WRITE: ${{ inputs.requireWritePermission }}
+        GITHUB_TOKEN: ${{ inputs.githubToken }}
+      with:
+        github-token: ${{ inputs.githubToken }}
+        script: |
+          const allowed = (process.env.ALLOWED_ASSOCIATIONS || '')
+            .split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
+          const requireWrite = (process.env.REQUIRE_WRITE || 'true') === 'true';
+          const comment = context.payload.comment;
+          const login = comment && comment.user && comment.user.login;
+          const assoc = (comment && comment.author_association || '').toUpperCase();
+          if (!login) {
+            core.setFailed('No commenter login on payload');
+            core.setOutput('allowed', 'false');
+            return;
+          }
+          const assocOk = allowed.includes(assoc);
+          let writeOk = true;
+          if (requireWrite) {
+            try {
+              const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                username: login,
+              });
+              writeOk = ['admin', 'maintain', 'write'].includes(data.permission);
+            } catch (e) {
+              writeOk = false;
+            }
+          }
+          const ok = assocOk && writeOk;
+          if (!ok) {
+            core.info(`Rejecting comment from ${login} (assoc=${assoc}, writeOk=${writeOk})`);
+            try {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: comment.id,
+                body: (comment.body || '') +
+                      '\n\n> :no_entry_sign: This comment is not authorized to trigger workflows.',
+              });
+            } catch (e) { core.warning(`Could not annotate comment: ${e.message}`); }
+            core.setOutput('allowed', 'false');
+            core.setFailed(`Commenter ${login} not authorized`);
+            return;
+          }
+          core.setOutput('allowed', 'true');

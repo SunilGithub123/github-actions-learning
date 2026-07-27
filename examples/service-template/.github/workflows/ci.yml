@@ -1,0 +1,12 @@
+name: CI
+run-name: ${{ format('{0} on {1}', github.workflow, github.ref_name) }}
+on: [pull_request]
+permissions: {}
+jobs:
+  test:
+    permissions:
+      contents: read
+      actions: write
+    uses: my-org/shared-actions/.github/workflows/test-java-mvn.yml@v1
+    with:
+      javaVersion: '21'

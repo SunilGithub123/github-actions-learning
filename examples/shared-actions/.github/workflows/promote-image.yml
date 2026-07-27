@@ -1,0 +1,120 @@
+# Purpose: promote an already-built image by digest between registries, preserving the manifest list.
+# Caller: uses: my-org/shared-actions/.github/workflows/promote-image.yml@v1
+run-name: >-
+  ${{ github.event_name == 'pull_request'
+    && format('PR #{0}: {1}', github.event.pull_request.number, github.event.pull_request.title)
+    || github.event_name == 'issue_comment'
+    && format('Comment #{0}: {1}', github.event.issue.number, github.event.comment.body)
+    || format('{0} on {1}', github.workflow, github.ref_name) }}
+
+permissions: {}
+on:
+  workflow_call:
+    inputs:
+      sourceRegistry:
+        type: string
+        required: true
+      sourceImage:
+        type: string
+        required: true
+      sourceDigest:
+        type: string
+        required: true
+      targetRegistry:
+        type: string
+        required: true
+      targetImage:
+        type: string
+        required: true
+      targetTag:
+        type: string
+        required: true
+      verifySignature:
+        type: string
+        default: 'true'
+      signatureIdentityRegexp:
+        type: string
+        default: ''
+      signTarget:
+        type: string
+        default: 'true'
+    secrets:
+      sourceRegistryUser:
+        required: false
+      sourceRegistryPassword:
+        required: false
+      targetRegistryUser:
+        required: false
+      targetRegistryPassword:
+        required: false
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+      - name: Install regctl
+        uses: regclient/regctl-action@50e56e7b5f96eba52f6a92b9d5cbbcd3f4bd8e9c # v0.8.3
+      - name: Install cosign
+        if: ${{ inputs.verifySignature == 'true' || inputs.signTarget == 'true' }}
+        uses: sigstore/cosign-installer@1aa8e0f2454b781fbf0fbf306a4c9533a0c57409 # v3.7.0
+      - name: Authenticate source registry
+        env:
+          REGISTRY: ${{ inputs.sourceRegistry }}
+          USERNAME: ${{ secrets.sourceRegistryUser || github.actor }}
+          PASSWORD: ${{ secrets.sourceRegistryPassword || github.token }}
+        run: regctl registry login "$REGISTRY" --user "$USERNAME" --pass-stdin <<< "$PASSWORD"
+      - name: Authenticate target registry
+        env:
+          REGISTRY: ${{ inputs.targetRegistry }}
+          USERNAME: ${{ secrets.targetRegistryUser || github.actor }}
+          PASSWORD: ${{ secrets.targetRegistryPassword || github.token }}
+        run: regctl registry login "$REGISTRY" --user "$USERNAME" --pass-stdin <<< "$PASSWORD"
+      - name: Verify source signature
+        if: ${{ inputs.verifySignature == 'true' }}
+        env:
+          SOURCE_REGISTRY: ${{ inputs.sourceRegistry }}
+          SOURCE_IMAGE: ${{ inputs.sourceImage }}
+          SOURCE_DIGEST: ${{ inputs.sourceDigest }}
+          SIGNATURE_IDENTITY_REGEXP: ${{ inputs.signatureIdentityRegexp }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SIGNATURE_IDENTITY_REGEXP" ]; then
+            echo "signatureIdentityRegexp is required when verifySignature is true" >&2
+            exit 1
+          fi
+          cosign verify "$SOURCE_REGISTRY/$SOURCE_IMAGE@$SOURCE_DIGEST" \
+            --certificate-identity-regexp "$SIGNATURE_IDENTITY_REGEXP" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+      - name: Copy image by digest
+        env:
+          SOURCE_REGISTRY: ${{ inputs.sourceRegistry }}
+          SOURCE_IMAGE: ${{ inputs.sourceImage }}
+          SOURCE_DIGEST: ${{ inputs.sourceDigest }}
+          TARGET_REGISTRY: ${{ inputs.targetRegistry }}
+          TARGET_IMAGE: ${{ inputs.targetImage }}
+          TARGET_TAG: ${{ inputs.targetTag }}
+        run: |
+          set -euo pipefail
+          source_ref="$SOURCE_REGISTRY/$SOURCE_IMAGE@$SOURCE_DIGEST"
+          target_ref="$TARGET_REGISTRY/$TARGET_IMAGE:$TARGET_TAG"
+          regctl image copy "$source_ref" "$target_ref"
+      - name: Sign target digest
+        if: ${{ inputs.signTarget == 'true' }}
+        env:
+          TARGET_REGISTRY: ${{ inputs.targetRegistry }}
+          TARGET_IMAGE: ${{ inputs.targetImage }}
+          TARGET_TAG: ${{ inputs.targetTag }}
+        run: |
+          set -euo pipefail
+          target_ref="$TARGET_REGISTRY/$TARGET_IMAGE:$TARGET_TAG"
+          target_digest="$(regctl image digest "$target_ref")"
+          cosign sign --yes "$TARGET_REGISTRY/$TARGET_IMAGE@$target_digest"

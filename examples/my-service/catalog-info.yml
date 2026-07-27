@@ -1,0 +1,13 @@
+# Optional: include this file only if your organization runs Backstage.
+apiVersion: backstage.io/v1beta3
+kind: Component
+metadata:
+  name: my-service
+  description: Example Java Spring Boot service for GitHub Actions learning.
+  tags:
+    - java
+    - spring-boot
+spec:
+  type: service
+  lifecycle: production
+  owner: my-org/my-service-maintainers

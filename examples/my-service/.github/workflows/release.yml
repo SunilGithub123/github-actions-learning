@@ -1,0 +1,31 @@
+name: Release
+
+run-name: >-
+  ${{ github.event_name == 'pull_request'
+    && format('PR #{0}: {1}', github.event.pull_request.number, github.event.pull_request.title)
+    || github.event_name == 'issue_comment'
+    && format('Comment #{0}: {1}', github.event.issue.number, github.event.comment.body)
+    || format('{0} on {1}', github.workflow, github.ref_name) }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      releaseVersion:
+        description: Version to release, for example 1.2.3
+        required: true
+        type: string
+      developmentVersion:
+        description: Next development version, for example 1.2.4-SNAPSHOT
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  release:
+    uses: my-org/shared-actions/.github/workflows/mvn-release.yml@v1
+    with:
+      javaVersion: '21'
+      releaseVersion: ${{ inputs.releaseVersion }}
+      developmentVersion: ${{ inputs.developmentVersion }}
+    secrets: inherit

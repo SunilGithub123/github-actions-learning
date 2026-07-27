@@ -1,0 +1,287 @@
+# Required secrets (from caller):
+#   - REGISTRY_PASSWORD      (build-docker)
+# Optional secrets:
+#   - NPM_TOKEN              (setup-node)
+# Arm64 default uses the GitHub-hosted runner. For self-hosted builds, pass
+# '["self-hosted", "my-large-arm64-docker"]' as mainBuildRunnerArm64.
+# Purpose: build amd64 and arm64 Docker images, merge a multi-arch manifest, sign, attest, and scan it.
+# Inputs: image name, revision, Docker context, runtime versions, runners, registry, and security toggles.
+# Caller: uses: my-org/shared-actions/.github/workflows/build-docker.yml@v1
+run-name: >-
+  ${{ github.event_name == 'pull_request'
+    && format('PR #{0}: {1}', github.event.pull_request.number, github.event.pull_request.title)
+    || github.event_name == 'issue_comment'
+    && format('Comment #{0}: {1}', github.event.issue.number, github.event.comment.body)
+    || format('{0} on {1}', github.workflow, github.ref_name) }}
+
+permissions: {}
+on:
+  workflow_call:
+    inputs:
+      sha:
+        type: string
+        required: true
+      imageName:
+        type: string
+        required: true
+      dockerFile:
+        type: string
+        default: Dockerfile
+      context:
+        type: string
+        default: .
+      buildCommand:
+        type: string
+        required: true
+      push:
+        type: boolean
+        default: true
+      javaVersion:
+        type: string
+        default: '0'
+      nodeVersion:
+        type: string
+        default: '0'
+      registry:
+        type: string
+        default: ghcr.io/my-org
+      mainBuildRunnerAmd64:
+        type: string
+        default: '["ubuntu-latest"]'
+      mainBuildRunnerArm64:
+        type: string
+        default: '["ubuntu-24.04-arm"]'
+      additionalTags:
+        type: string
+        default: ''
+      signImage:
+        type: string
+        default: 'true'
+      generateSbom:
+        type: string
+        default: 'true'
+      scanImage:
+        type: string
+        default: 'true'
+      trivySeverity:
+        type: string
+        default: HIGH,CRITICAL
+    secrets:
+      registryUser:
+        required: false
+      registryPassword:
+        required: false
+
+jobs:
+  build-amd64:
+    runs-on: ${{ fromJSON(inputs.mainBuildRunnerAmd64) }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.build.outputs.image }}
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.event.pull_request.head.sha || inputs.sha }}-docker-amd64
+      cancel-in-progress: true
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+      - name: Build amd64 image
+        id: build
+        uses: my-org/shared-actions/action-build-docker@v1
+        with:
+          sha: ${{ inputs.sha }}
+          imageName: ${{ inputs.imageName }}
+          dockerFile: ${{ inputs.dockerFile }}
+          context: ${{ inputs.context }}
+          buildCommand: ${{ inputs.buildCommand }}
+          push: ${{ inputs.push && 'true' || 'false' }}
+          architecture: amd64
+          javaVersion: ${{ inputs.javaVersion }}
+          nodeVersion: ${{ inputs.nodeVersion }}
+          registry: ${{ inputs.registry }}
+          registryUser: ${{ secrets.registryUser || github.actor }}
+          registryPassword: ${{ secrets.registryPassword || github.token }}
+  build-arm64:
+    runs-on: ${{ fromJSON(inputs.mainBuildRunnerArm64) }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.build.outputs.image }}
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.event.pull_request.head.sha || inputs.sha }}-docker-arm64
+      cancel-in-progress: true
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+      - name: Build arm64 image
+        id: build
+        uses: my-org/shared-actions/action-build-docker@v1
+        with:
+          sha: ${{ inputs.sha }}
+          imageName: ${{ inputs.imageName }}
+          dockerFile: ${{ inputs.dockerFile }}
+          context: ${{ inputs.context }}
+          buildCommand: ${{ inputs.buildCommand }}
+          push: ${{ inputs.push && 'true' || 'false' }}
+          architecture: arm64
+          javaVersion: ${{ inputs.javaVersion }}
+          nodeVersion: ${{ inputs.nodeVersion }}
+          registry: ${{ inputs.registry }}
+          registryUser: ${{ secrets.registryUser || github.actor }}
+          registryPassword: ${{ secrets.registryPassword || github.token }}
+  manifest-merge:
+    if: ${{ inputs.push }}
+    needs: [build-amd64, build-arm64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      issues: write
+      pull-requests: write
+      id-token: write
+      attestations: write
+      security-events: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+      - name: Log in to registry
+        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+        with:
+          registry: ${{ inputs.registry }}
+          username: ${{ secrets.registryUser || github.actor }}
+          password: ${{ secrets.registryPassword || github.token }}
+      - name: Merge and push manifests
+        id: merge
+        env:
+          IMAGE: ${{ inputs.registry }}/${{ inputs.imageName }}
+          SHA: ${{ inputs.sha }}
+          EXTRA_TAGS: ${{ inputs.additionalTags }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || '' }}
+          EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          tags=("$SHA")
+          if [ "$GIT_REF" = "refs/heads/main" ]; then
+            tags+=(latest "main-${SHA}")
+          elif [ "$GIT_REF" = "refs/heads/master" ]; then
+            tags+=(latest "master-${SHA}")
+          elif [ "$GIT_REF" = "refs/heads/develop" ]; then
+            tags+=("develop-${SHA}")
+          elif [[ "$GIT_REF" == refs/heads/release-* ]]; then
+            tags+=("release-${SHA}")
+          fi
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_NUMBER" ]; then
+            tags+=("pr-${PR_NUMBER}-${SHA}")
+          fi
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && tags+=("$tag")
+          done <<< "$EXTRA_TAGS"
+          for tag in "${tags[@]}"; do
+            docker buildx imagetools create               -t "$IMAGE:$tag"               "$IMAGE:$SHA-amd64"               "$IMAGE:$SHA-arm64"
+          done
+          digest="$(docker buildx imagetools inspect "$IMAGE:$SHA" --format '{{.Manifest.Digest}}')"
+          image_ref="$IMAGE@$digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "image_ref=$image_ref" >> "$GITHUB_OUTPUT"
+      - name: Install cosign
+        if: ${{ inputs.signImage == 'true' || inputs.generateSbom == 'true' }}
+        uses: sigstore/cosign-installer@1aa8e0f2454b781fbf0fbf306a4c9533a0c57409 # v3.7.0
+      - name: Sign image digest
+        if: ${{ inputs.signImage == 'true' }}
+        env:
+          IMAGE_REF: ${{ steps.merge.outputs.image_ref }}
+        run: cosign sign --yes "$IMAGE_REF"
+      - name: Generate SPDX SBOM
+        if: ${{ inputs.generateSbom == 'true' }}
+        uses: anchore/sbom-action@df80a981bc6edbc4e220a492d3cbe9f5547a6e75 # v0.17.9
+        with:
+          image: ${{ steps.merge.outputs.image_ref }}
+          format: spdx-json
+          output-file: sbom.spdx.json
+          upload-artifact: false
+      - name: Upload SPDX SBOM artifact
+        if: ${{ inputs.generateSbom == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: image-sbom-spdx
+          path: sbom.spdx.json
+          if-no-files-found: error
+      - name: Attach SBOM attestation
+        if: ${{ inputs.generateSbom == 'true' }}
+        env:
+          IMAGE_REF: ${{ steps.merge.outputs.image_ref }}
+        run: cosign attest --yes --predicate sbom.spdx.json --type spdx "$IMAGE_REF"
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-name: ${{ inputs.registry }}/${{ inputs.imageName }}
+          subject-digest: ${{ steps.merge.outputs.digest }}
+          push-to-registry: true
+      - name: Run Trivy image scan
+        if: ${{ inputs.scanImage == 'true' }}
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ steps.merge.outputs.image_ref }}
+          format: sarif
+          output: trivy-results.sarif
+          severity: ${{ inputs.trivySeverity }}
+          exit-code: '1'
+          ignore-unfixed: true
+      - name: Upload Trivy SARIF
+        if: ${{ inputs.scanImage == 'true' && always() }}
+        uses: github/codeql-action/upload-sarif@a65a038433a26f4363cf9f029e3b9ceac831ad5d # v3.28.10
+        with:
+          sarif_file: trivy-results.sarif
+      - name: Comment on push success
+        if: ${{ github.event_name == 'issue_comment' && contains(github.event.comment.body, 'docker push') && github.event.issue.pull_request && success() }}
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        env:
+          IMAGE_REF: ${{ inputs.registry }}/${{ inputs.imageName }}:${{ inputs.sha }}
+        with:
+          script: |
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: `:white_check_mark: Docker image pushed: \`${process.env.IMAGE_REF}\``
+            });
+      - name: Comment on push failure
+        if: ${{ github.event_name == 'issue_comment' && contains(github.event.comment.body, 'docker push') && github.event.issue.pull_request && failure() }}
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        env:
+          IMAGE_REF: ${{ inputs.registry }}/${{ inputs.imageName }}:${{ inputs.sha }}
+        with:
+          script: |
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: ':red_circle: Docker image push failed.'
+            });
+      - name: Write summary
+        if: always()
+        env:
+          IMAGE_REF: ${{ steps.merge.outputs.image_ref }}
+          DIGEST: ${{ steps.merge.outputs.digest }}
+        run: |
+          {
+            echo "## Build result"
+            echo ""
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            printf "| Image | \`%s\` |\n" "$IMAGE_REF"
+            printf "| Digest | \`%s\` |\n" "$DIGEST"
+          } >> "$GITHUB_STEP_SUMMARY"
+        shell: bash

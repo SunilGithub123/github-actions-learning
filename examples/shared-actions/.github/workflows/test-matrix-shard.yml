@@ -1,0 +1,163 @@
+# Purpose: shard large Java test suites across a generated runner matrix.
+# Caller: uses: my-org/shared-actions/.github/workflows/test-matrix-shard.yml@v1
+run-name: >-
+  ${{ github.event_name == 'pull_request'
+    && format('PR #{0}: {1}', github.event.pull_request.number, github.event.pull_request.title)
+    || github.event_name == 'issue_comment'
+    && format('Comment #{0}: {1}', github.event.issue.number, github.event.comment.body)
+    || format('{0} on {1}', github.workflow, github.ref_name) }}
+
+permissions: {}
+on:
+  workflow_call:
+    inputs:
+      javaVersion:
+        type: string
+        default: '21'
+      shardCount:
+        type: number
+        default: 4
+      testCommand:
+        type: string
+        default: mvn -B test
+      shardArgProperty:
+        type: string
+        default: shardIndex
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      shards: ${{ steps.shards.outputs.shards }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+      - name: Generate shard matrix
+        id: shards
+        env:
+          SHARD_COUNT: ${{ inputs.shardCount }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+          count = int(os.environ["SHARD_COUNT"])
+          if count < 1 or count > 256:
+              raise SystemExit("shardCount must be between 1 and 256")
+          print(f"shards={json.dumps(list(range(count)))}")
+          PY
+
+  test:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Set up Java and Maven
+        uses: my-org/shared-actions/action-setup-java@v1
+        with:
+          javaVersion: ${{ inputs.javaVersion }}
+          ghToken: ${{ github.token }}
+      - name: Run shard
+        env:
+          TEST_COMMAND: ${{ inputs.testCommand }}
+          SHARD_ARG_PROPERTY: ${{ inputs.shardArgProperty }}
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_COUNT: ${{ inputs.shardCount }}
+        run: |
+          set -euo pipefail
+          count_property="${SHARD_ARG_PROPERTY}Count"
+          bash -eo pipefail -c "$TEST_COMMAND -D${SHARD_ARG_PROPERTY}=${SHARD_INDEX} -D${count_property}=${SHARD_COUNT}"
+      - name: Upload shard JUnit XML
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: junit-shard-${{ matrix.shard }}
+          if-no-files-found: warn
+          path: |
+            **/target/surefire-reports/*.xml
+            **/target/failsafe-reports/*.xml
+
+  merge-junit:
+    needs: test
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+      - name: Download shard reports
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: junit-shard-*
+          path: junit-shards
+          merge-multiple: true
+      - name: Merge JUnit XML
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import html
+          import xml.etree.ElementTree as ET
+
+          files = sorted(Path("junit-shards").rglob("*.xml"))
+          totals = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0, "time": 0.0}
+          suites = []
+          for file in files:
+              try:
+                  root = ET.parse(file).getroot()
+              except ET.ParseError:
+                  continue
+              roots = list(root) if root.tag == "testsuites" else [root]
+              for suite in roots:
+                  if suite.tag != "testsuite":
+                      continue
+                  for key in ("tests", "failures", "errors", "skipped"):
+                      totals[key] += int(float(suite.attrib.get(key, "0") or 0))
+                  totals["time"] += float(suite.attrib.get("time", "0") or 0)
+                  suites.append(ET.tostring(suite, encoding="unicode"))
+
+          Path("aggregate-junit").mkdir(exist_ok=True)
+          attrs = " ".join(
+              f'{key}="{html.escape(str(value))}"'
+              for key, value in {
+                  "name": "aggregate",
+                  "tests": totals["tests"],
+                  "failures": totals["failures"],
+                  "errors": totals["errors"],
+                  "skipped": totals["skipped"],
+                  "time": f'{totals["time"]:.3f}',
+              }.items()
+          )
+          Path("aggregate-junit/TEST-aggregate.xml").write_text(
+              f'<?xml version="1.0" encoding="UTF-8"?>\n<testsuites {attrs}>\n'
+              + "\n".join(suites)
+              + "\n</testsuites>\n"
+          )
+          PY
+      - name: Upload aggregate JUnit XML
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: junit-aggregate
+          path: aggregate-junit/TEST-aggregate.xml

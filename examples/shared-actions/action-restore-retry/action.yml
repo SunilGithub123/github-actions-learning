@@ -1,0 +1,87 @@
+name: Restore cache with retry
+description: Restore an Actions cache with guarded retries for flaky cache backends.
+inputs:
+  path:
+    description: Paths to restore from cache.
+    required: true
+  key:
+    description: Primary cache key.
+    required: true
+  restore-keys:
+    description: Fallback cache keys.
+    required: false
+    default: ''
+  max-attempts:
+    description: Maximum attempts, capped at three.
+    required: false
+    default: '3'
+  sleep-seconds:
+    description: Seconds to sleep between retry attempts.
+    required: false
+    default: '5'
+outputs:
+  cache-hit:
+    description: Whether an exact cache match was restored.
+    value: ${{ steps.result.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - name: Restore cache attempt 1
+      id: first
+      continue-on-error: true
+      uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      with:
+        path: ${{ inputs.path }}
+        key: ${{ inputs.key }}
+        restore-keys: ${{ inputs.restore-keys }}
+    - name: Wait before attempt 2
+      if: ${{ steps.first.outcome == 'failure' && fromJSON(inputs.max-attempts) >= 2 }}
+      shell: bash
+      env:
+        SLEEP_SECONDS: ${{ inputs.sleep-seconds }}
+      run: sleep "$SLEEP_SECONDS"
+    - name: Restore cache attempt 2
+      id: retry1
+      if: ${{ steps.first.outcome == 'failure' && fromJSON(inputs.max-attempts) >= 2 }}
+      continue-on-error: true
+      uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      with:
+        path: ${{ inputs.path }}
+        key: ${{ inputs.key }}
+        restore-keys: ${{ inputs.restore-keys }}
+    - name: Wait before attempt 3
+      if: ${{ steps.first.outcome == 'failure' && steps.retry1.outcome == 'failure' && fromJSON(inputs.max-attempts) >= 3 }}
+      shell: bash
+      env:
+        SLEEP_SECONDS: ${{ inputs.sleep-seconds }}
+      run: sleep "$SLEEP_SECONDS"
+    - name: Restore cache attempt 3
+      id: retry2
+      if: ${{ steps.first.outcome == 'failure' && steps.retry1.outcome == 'failure' && fromJSON(inputs.max-attempts) >= 3 }}
+      continue-on-error: true
+      uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      with:
+        path: ${{ inputs.path }}
+        key: ${{ inputs.key }}
+        restore-keys: ${{ inputs.restore-keys }}
+    - name: Resolve cache result
+      id: result
+      shell: bash
+      env:
+        FIRST_OUTCOME: ${{ steps.first.outcome }}
+        FIRST_CACHE_HIT: ${{ steps.first.outputs.cache-hit }}
+        RETRY1_OUTCOME: ${{ steps.retry1.outcome }}
+        RETRY1_CACHE_HIT: ${{ steps.retry1.outputs.cache-hit }}
+        RETRY2_OUTCOME: ${{ steps.retry2.outcome }}
+        RETRY2_CACHE_HIT: ${{ steps.retry2.outputs.cache-hit }}
+      run: |
+        if [ "$FIRST_OUTCOME" = 'success' ]; then
+          echo "cache-hit=$FIRST_CACHE_HIT" >> "$GITHUB_OUTPUT"
+        elif [ "$RETRY1_OUTCOME" = 'success' ]; then
+          echo "cache-hit=$RETRY1_CACHE_HIT" >> "$GITHUB_OUTPUT"
+        elif [ "$RETRY2_OUTCOME" = 'success' ]; then
+          echo "cache-hit=$RETRY2_CACHE_HIT" >> "$GITHUB_OUTPUT"
+        else
+          echo 'cache-hit=false' >> "$GITHUB_OUTPUT"
+          exit 1
+        fi

@@ -1,0 +1,70 @@
+# Purpose: deploy through a regional wrapper that delegates to the standard Kubernetes deploy workflow.
+# Inputs: region, environment, image, namespace, values file, timeout, cluster, and role details.
+# Required secrets (from caller): none.
+# Caller: uses: my-org/shared-actions/.github/workflows/deploy-region.yml@v1
+run-name: >-
+  ${{ github.event_name == 'pull_request'
+    && format('PR #{0}: {1}', github.event.pull_request.number, github.event.pull_request.title)
+    || github.event_name == 'issue_comment'
+    && format('Comment #{0}: {1}', github.event.issue.number, github.event.comment.body)
+    || format('{0} on {1}', github.workflow, github.ref_name) }}
+
+on:
+  workflow_call:
+    inputs:
+      region:
+        type: string
+        required: true
+      environment:
+        type: string
+        required: true
+      imageName:
+        type: string
+        required: true
+      imageTag:
+        type: string
+        required: true
+      namespace:
+        type: string
+        required: true
+      valuesFile:
+        type: string
+        default: helm/values.yaml
+      timeout:
+        type: string
+        default: '600'
+      awsAccountId:
+        type: string
+        required: true
+      roleName:
+        type: string
+        required: true
+      clusterName:
+        type: string
+        required: true
+      releaseName:
+        type: string
+        default: my-service
+      chartPath:
+        type: string
+        default: helm/
+
+permissions: {}
+
+jobs:
+  deploy:
+    uses: my-org/shared-actions/.github/workflows/deploy-k8s.yml@v1
+    # permissions: are set by the callee reusable
+    with:
+      environment: ${{ inputs.environment }}
+      imageName: ${{ inputs.imageName }}
+      imageTag: ${{ inputs.imageTag }}
+      namespace: ${{ inputs.namespace }}
+      valuesFile: ${{ inputs.valuesFile }}
+      timeout: ${{ inputs.timeout }}
+      awsAccountId: ${{ inputs.awsAccountId }}
+      awsRegion: ${{ inputs.region }}
+      roleName: ${{ inputs.roleName }}
+      clusterName: ${{ inputs.clusterName }}
+      releaseName: ${{ inputs.releaseName }}
+      chartPath: ${{ inputs.chartPath }}

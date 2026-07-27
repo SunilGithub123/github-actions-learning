@@ -1,0 +1,318 @@
+# Required secrets (from caller):
+#   - none
+# Purpose: deploy a Helm release to Kubernetes with environment protection, OIDC cloud auth, signature verification, rollout gates, and rollback.
+# Inputs: target environment, image, namespace, values file, timeout, cluster, role details, and deployment strategy.
+# Caller: uses: my-org/shared-actions/.github/workflows/deploy-k8s.yml@v1
+run-name: >-
+  ${{ github.event_name == 'pull_request'
+    && format('PR #{0}: {1}', github.event.pull_request.number, github.event.pull_request.title)
+    || github.event_name == 'issue_comment'
+    && format('Comment #{0}: {1}', github.event.issue.number, github.event.comment.body)
+    || format('{0} on {1}', github.workflow, github.ref_name) }}
+
+permissions: {}
+on:
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        required: true
+      imageName:
+        type: string
+        required: true
+      imageTag:
+        type: string
+        required: true
+      imageDigest:
+        type: string
+        default: ''
+      namespace:
+        type: string
+        required: true
+      valuesFile:
+        type: string
+        default: helm/values.yaml
+      timeout:
+        type: string
+        default: '600'
+      awsAccountId:
+        type: string
+        required: true
+      awsRegion:
+        type: string
+        default: us-east-1
+      roleName:
+        type: string
+        required: true
+      clusterName:
+        type: string
+        required: true
+      releaseName:
+        type: string
+        default: my-service
+      chartPath:
+        type: string
+        default: helm/
+      deploymentName:
+        type: string
+        default: my-service
+      verifySignature:
+        type: string
+        default: 'true'
+      signatureIdentityRegexp:
+        type: string
+        default: ''
+      smokeTestCommand:
+        type: string
+        default: ''
+      strategy:
+        type: string
+        default: rolling
+      canaryPercent:
+        type: number
+        default: 0
+      canaryBakeSeconds:
+        type: number
+        default: 300
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write
+      deployments: write
+    concurrency:
+      group: deploy-${{ inputs.environment }}-${{ inputs.namespace }}
+      cancel-in-progress: false
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install cosign
+        if: ${{ inputs.verifySignature == 'true' }}
+        uses: sigstore/cosign-installer@1aa8e0f2454b781fbf0fbf306a4c9533a0c57409 # v3.7.0
+      - name: Verify image signature
+        if: ${{ inputs.verifySignature == 'true' }}
+        env:
+          IMAGE_NAME: ${{ inputs.imageName }}
+          IMAGE_DIGEST: ${{ inputs.imageDigest }}
+          SIGNATURE_IDENTITY_REGEXP: ${{ inputs.signatureIdentityRegexp }}
+        run: |
+          set -euo pipefail
+          if [ -z "$IMAGE_DIGEST" ]; then
+            echo "imageDigest is required when verifySignature is true" >&2
+            exit 1
+          fi
+          if [ -z "$SIGNATURE_IDENTITY_REGEXP" ]; then
+            echo "signatureIdentityRegexp is required when verifySignature is true" >&2
+            exit 1
+          fi
+          cosign verify "$IMAGE_NAME@$IMAGE_DIGEST"             --certificate-identity-regexp "$SIGNATURE_IDENTITY_REGEXP"             --certificate-oidc-issuer https://token.actions.githubusercontent.com
+      - name: Authenticate to AWS
+        uses: my-org/shared-actions/action-aws-auth@v1
+        with:
+          awsAccountId: ${{ inputs.awsAccountId }}
+          awsRegion: ${{ inputs.awsRegion }}
+          roleName: ${{ inputs.roleName }}
+      - name: Update kubeconfig
+        env:
+          CLUSTER_NAME: ${{ inputs.clusterName }}
+          AWS_REGION: ${{ inputs.awsRegion }}
+        run: aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$AWS_REGION"
+      - name: Create GitHub deployment
+        id: deployment
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        env:
+          DEPLOY_ENVIRONMENT: ${{ inputs.environment }}
+          IMAGE_NAME: ${{ inputs.imageName }}
+          IMAGE_TAG: ${{ inputs.imageTag }}
+        with:
+          script: |
+            const deployment = await github.rest.repos.createDeployment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              ref: context.sha,
+              environment: process.env.DEPLOY_ENVIRONMENT,
+              auto_merge: false,
+              required_contexts: [],
+              payload: {
+                image: `${process.env.IMAGE_NAME}:${process.env.IMAGE_TAG}`
+              }
+            });
+            core.setOutput('deployment_id', String(deployment.data.id));
+      - name: Mark deployment in progress
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        env:
+          DEPLOYMENT_ID: ${{ steps.deployment.outputs.deployment_id }}
+          DEPLOY_ENVIRONMENT: ${{ inputs.environment }}
+        with:
+          script: |
+            await github.rest.repos.createDeploymentStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              deployment_id: Number(process.env.DEPLOYMENT_ID),
+              state: 'in_progress',
+              environment: process.env.DEPLOY_ENVIRONMENT,
+              log_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`
+            });
+      - name: Capture previous Helm revision
+        id: previous
+        env:
+          RELEASE_NAME: ${{ inputs.releaseName }}
+          NAMESPACE: ${{ inputs.namespace }}
+        run: |
+          set -euo pipefail
+          revision="$(helm status "$RELEASE_NAME" --namespace "$NAMESPACE" --output json 2>/dev/null | jq -r '.version // 0' || true)"
+          if [ -z "$revision" ] || [ "$revision" = "null" ]; then
+            revision="0"
+          fi
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+      - name: Deploy Helm release
+        if: ${{ inputs.strategy != 'canary' }}
+        env:
+          RELEASE_NAME: ${{ inputs.releaseName }}
+          CHART_PATH: ${{ inputs.chartPath }}
+          NAMESPACE: ${{ inputs.namespace }}
+          VALUES_FILE: ${{ inputs.valuesFile }}
+          IMAGE_NAME: ${{ inputs.imageName }}
+          IMAGE_TAG: ${{ inputs.imageTag }}
+          DEPLOY_TIMEOUT: ${{ inputs.timeout }}
+        run: |
+          helm upgrade --install "$RELEASE_NAME" "$CHART_PATH"             --namespace "$NAMESPACE"             --create-namespace             --values "$VALUES_FILE"             --set image.repository="$IMAGE_NAME"             --set image.tag="$IMAGE_TAG"             --wait             --timeout "${DEPLOY_TIMEOUT}s"
+      - name: Deploy canary Helm release
+        if: ${{ inputs.strategy == 'canary' }}
+        env:
+          RELEASE_NAME: ${{ inputs.releaseName }}
+          CHART_PATH: ${{ inputs.chartPath }}
+          NAMESPACE: ${{ inputs.namespace }}
+          VALUES_FILE: ${{ inputs.valuesFile }}
+          IMAGE_NAME: ${{ inputs.imageName }}
+          IMAGE_TAG: ${{ inputs.imageTag }}
+          DEPLOY_TIMEOUT: ${{ inputs.timeout }}
+          CANARY_PERCENT: ${{ inputs.canaryPercent }}
+        run: |
+          # This simple teaching example expects the chart to understand replicaCount.canary.
+          # Production teams often use Argo Rollouts or Flagger for traffic-weighted canaries.
+          helm upgrade --install "$RELEASE_NAME" "$CHART_PATH"             --namespace "$NAMESPACE"             --create-namespace             --values "$VALUES_FILE"             --set image.repository="$IMAGE_NAME"             --set image.tag="$IMAGE_TAG"             --set replicaCount.canary="$CANARY_PERCENT"             --wait             --timeout "${DEPLOY_TIMEOUT}s"
+      - name: Wait for rollout
+        env:
+          DEPLOYMENT_NAME: ${{ inputs.deploymentName }}
+          NAMESPACE: ${{ inputs.namespace }}
+          DEPLOY_TIMEOUT: ${{ inputs.timeout }}
+        run: kubectl rollout status "deployment/$DEPLOYMENT_NAME" --namespace "$NAMESPACE" --timeout "${DEPLOY_TIMEOUT}s"
+      - name: Bake canary
+        if: ${{ inputs.strategy == 'canary' }}
+        env:
+          CANARY_BAKE_SECONDS: ${{ inputs.canaryBakeSeconds }}
+        run: sleep "$CANARY_BAKE_SECONDS"
+      - name: Run smoke test
+        if: ${{ inputs.smokeTestCommand != '' }}
+        env:
+          SMOKE_TEST_COMMAND: ${{ inputs.smokeTestCommand }}
+        run: |
+          set -euo pipefail
+          bash -euo pipefail -c "$SMOKE_TEST_COMMAND"
+      - name: Promote canary
+        if: ${{ inputs.strategy == 'canary' }}
+        env:
+          RELEASE_NAME: ${{ inputs.releaseName }}
+          CHART_PATH: ${{ inputs.chartPath }}
+          NAMESPACE: ${{ inputs.namespace }}
+          VALUES_FILE: ${{ inputs.valuesFile }}
+          IMAGE_NAME: ${{ inputs.imageName }}
+          IMAGE_TAG: ${{ inputs.imageTag }}
+          DEPLOY_TIMEOUT: ${{ inputs.timeout }}
+        run: |
+          helm upgrade --install "$RELEASE_NAME" "$CHART_PATH"             --namespace "$NAMESPACE"             --values "$VALUES_FILE"             --set image.repository="$IMAGE_NAME"             --set image.tag="$IMAGE_TAG"             --set replicaCount.canary=0             --wait             --timeout "${DEPLOY_TIMEOUT}s"
+      - name: Mark deployment success
+        if: ${{ success() }}
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        env:
+          DEPLOYMENT_ID: ${{ steps.deployment.outputs.deployment_id }}
+          DEPLOY_ENVIRONMENT: ${{ inputs.environment }}
+        with:
+          script: |
+            await github.rest.repos.createDeploymentStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              deployment_id: Number(process.env.DEPLOYMENT_ID),
+              state: 'success',
+              environment: process.env.DEPLOY_ENVIRONMENT,
+              log_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`
+            });
+      - name: Roll back failed deployment
+        if: ${{ failure() }}
+        env:
+          RELEASE_NAME: ${{ inputs.releaseName }}
+          NAMESPACE: ${{ inputs.namespace }}
+          PREVIOUS_REVISION: ${{ steps.previous.outputs.revision }}
+        run: |
+          set -euo pipefail
+          if [ -n "$PREVIOUS_REVISION" ] && [ "$PREVIOUS_REVISION" != "0" ]; then
+            helm rollback "$RELEASE_NAME" "$PREVIOUS_REVISION" --namespace "$NAMESPACE"
+          else
+            echo "No previous Helm revision available for rollback" >&2
+          fi
+          exit 1
+      - name: Mark deployment failure
+        if: ${{ failure() }}
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        env:
+          DEPLOYMENT_ID: ${{ steps.deployment.outputs.deployment_id }}
+          DEPLOY_ENVIRONMENT: ${{ inputs.environment }}
+        with:
+          script: |
+            await github.rest.repos.createDeploymentStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              deployment_id: Number(process.env.DEPLOYMENT_ID),
+              state: 'failure',
+              environment: process.env.DEPLOY_ENVIRONMENT,
+              log_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`
+            });
+      - name: Mark deployment inactive after rollback
+        if: ${{ failure() }}
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        env:
+          DEPLOYMENT_ID: ${{ steps.deployment.outputs.deployment_id }}
+          DEPLOY_ENVIRONMENT: ${{ inputs.environment }}
+        with:
+          script: |
+            await github.rest.repos.createDeploymentStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              deployment_id: Number(process.env.DEPLOYMENT_ID),
+              state: 'inactive',
+              environment: process.env.DEPLOY_ENVIRONMENT,
+              log_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`
+            });
+      - name: Write summary
+        if: always()
+        env:
+          DEPLOY_ENVIRONMENT: ${{ inputs.environment }}
+          IMAGE_NAME: ${{ inputs.imageName }}
+          IMAGE_TAG: ${{ inputs.imageTag }}
+          IMAGE_DIGEST: ${{ inputs.imageDigest }}
+          NAMESPACE: ${{ inputs.namespace }}
+          RELEASE_NAME: ${{ inputs.releaseName }}
+          STRATEGY: ${{ inputs.strategy }}
+        run: |
+          {
+            echo "## Deployment result"
+            echo ""
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            printf "| Environment | \`%s\` |\n" "$DEPLOY_ENVIRONMENT"
+            printf "| Release | \`%s\` |\n" "$RELEASE_NAME"
+            printf "| Namespace | \`%s\` |\n" "$NAMESPACE"
+            printf "| Image | \`%s:%s\` |\n" "$IMAGE_NAME" "$IMAGE_TAG"
+            printf "| Digest | \`%s\` |\n" "$IMAGE_DIGEST"
+            printf "| Strategy | \`%s\` |\n" "$STRATEGY"
+          } >> "$GITHUB_STEP_SUMMARY"
+        shell: bash
