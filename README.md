@@ -131,7 +131,3 @@ github-actions-learning/
 Never commit real values for any of these placeholders — always inject
 them via GitHub **secrets** or **environments**.
 
-
-git config user.name "SunilGithub123"
-
-git push https://SunilGithub123:<PAT>@github.com/SunilGithub123/github-actions-learning.git main
